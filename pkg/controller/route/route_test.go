@@ -2767,13 +2767,43 @@ func TestSyncRouteToSecret(t *testing.T) {
 		}
 	})
 
-	t.Run("cross-Route collision rejects takeover and emits CollidingSecret", func(t *testing.T) {
+	t.Run("managed Route without acme.openshift.io/secret-name returns nil with zero Secret writes", func(t *testing.T) {
 		ctx := context.Background()
-		rc, _, kubeInf, routeInf := newTestRouteController()
-		recorder := record.NewFakeRecorder(10)
-		rc.recorder = recorder
+		rc, _, _, routeInf := newTestRouteController()
+		rc.recorder = record.NewFakeRecorder(10)
 		kubeClient := rc.kubeClient.(*fake.Clientset)
 
+		route := &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-route",
+				Namespace: "default",
+				UID:       "route-uid-no-secret-ann",
+				Annotations: map[string]string{
+					"kubernetes.io/tls-acme": "true",
+				},
+			},
+			Spec: routev1.RouteSpec{
+				Host: "example.com",
+				TLS: &routev1.TLSConfig{
+					Certificate: "cert-pem",
+					Key:         "key-pem",
+				},
+			},
+		}
+		_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(route)
+		kubeClient.ClearActions()
+
+		if err := rc.syncRouteToSecret(ctx, "default/test-route"); err != nil {
+			t.Fatalf("expected nil error for Route without secret-name annotation, got: %v", err)
+		}
+
+		creates, updates := countSecretWrites(kubeClient.Actions())
+		if creates != 0 || updates != 0 {
+			t.Errorf("expected 0 Secret create/update actions without secret-name annotation, got creates=%d updates=%d", creates, updates)
+		}
+	})
+
+	t.Run("Secret collision cases reject writes and emit CollidingSecret", func(t *testing.T) {
 		owningRoute := &routev1.Route{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "owning-route",
@@ -2781,32 +2811,94 @@ func TestSyncRouteToSecret(t *testing.T) {
 				UID:       "owning-route-uid",
 			},
 		}
-		requestingRoute := &routev1.Route{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "requesting-route",
-				Namespace: "default",
-				UID:       "requesting-route-uid",
-				Annotations: map[string]string{
-					"kubernetes.io/tls-acme": "true",
-					api.AcmeSecretName:       "shared-secret",
-				},
-			},
-			Spec: routev1.RouteSpec{
-				Host: "example.com",
-				TLS: &routev1.TLSConfig{
-					Certificate: "new-cert",
-					Key:         "new-key",
-				},
-			},
-		}
-		_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(owningRoute)
-		_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(requestingRoute)
 
-		existingSecret := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "shared-secret",
-				Namespace: "default",
-				OwnerReferences: []metav1.OwnerReference{
+		cases := []struct {
+			name        string
+			routeName   string
+			routeUID    types.UID
+			secretName  string
+			extraRoutes []*routev1.Route
+			ownerRefs   []metav1.OwnerReference
+			secretData  map[string][]byte
+		}{
+			{
+				name:        "cross-Route collision rejects takeover",
+				routeName:   "requesting-route",
+				routeUID:    "requesting-route-uid",
+				secretName:  "shared-secret",
+				extraRoutes: []*routev1.Route{owningRoute},
+				ownerRefs: []metav1.OwnerReference{
+					{
+						APIVersion: controllerKind.GroupVersion().String(),
+						Kind:       controllerKind.Kind,
+						Name:       owningRoute.Name,
+						UID:        owningRoute.UID,
+						Controller: &trueVal,
+					},
+				},
+				secretData: map[string][]byte{
+					corev1.TLSCertKey:       []byte("owner-cert"),
+					corev1.TLSPrivateKeyKey: []byte("owner-key"),
+				},
+			},
+			{
+				name:       "unowned Secret collision",
+				routeName:  "test-route",
+				routeUID:   "route-uid-6",
+				secretName: "unowned-secret",
+			},
+			{
+				name:       "wrong APIVersion controllerRef collision",
+				routeName:  "test-route",
+				routeUID:   "route-uid-7",
+				secretName: "wrong-apiversion-secret",
+				ownerRefs: []metav1.OwnerReference{
+					{
+						APIVersion: "example.io/v1",
+						Kind:       "Route",
+						Name:       "test-route",
+						UID:        "route-uid-7",
+						Controller: &trueVal,
+					},
+				},
+			},
+			{
+				name:       "non-Route Kind controllerRef collision",
+				routeName:  "test-route",
+				routeUID:   "route-uid-9",
+				secretName: "wrong-kind-secret",
+				ownerRefs: []metav1.OwnerReference{
+					{
+						APIVersion: controllerKind.GroupVersion().String(),
+						Kind:       "Ingress",
+						Name:       "test-route",
+						UID:        "route-uid-9",
+						Controller: &trueVal,
+					},
+				},
+			},
+			{
+				name:       "empty controllerRef UID with empty route UID",
+				routeName:  "test-route",
+				routeUID:   "",
+				secretName: "empty-uid-secret",
+				ownerRefs: []metav1.OwnerReference{
+					{
+						APIVersion: controllerKind.GroupVersion().String(),
+						Kind:       controllerKind.Kind,
+						Name:       "test-route",
+						UID:        "",
+						Controller: &trueVal,
+					},
+				},
+			},
+			{
+				name:        "empty route UID against owned Secret",
+				routeName:   "test-route",
+				routeUID:    "",
+				secretName:  "owned-secret-empty-route-uid",
+				extraRoutes: []*routev1.Route{owningRoute},
+				ownerRefs: []metav1.OwnerReference{
 					{
 						APIVersion: controllerKind.GroupVersion().String(),
 						Kind:       controllerKind.Kind,
@@ -2816,135 +2908,80 @@ func TestSyncRouteToSecret(t *testing.T) {
 					},
 				},
 			},
-			Type: corev1.SecretTypeTLS,
-			Data: map[string][]byte{
-				corev1.TLSCertKey:       []byte("owner-cert"),
-				corev1.TLSPrivateKeyKey: []byte("owner-key"),
-			},
-		}
-		_, _ = kubeClient.CoreV1().Secrets("default").Create(ctx, existingSecret, metav1.CreateOptions{})
-		_ = kubeInf.InformersForOrGlobal("default").Core().V1().Secrets().Informer().GetIndexer().Add(existingSecret)
-		kubeClient.ClearActions()
-
-		err := rc.syncRouteToSecret(ctx, "default/requesting-route")
-		if err == nil {
-			t.Fatalf("expected error on cross-Route Secret collision, got nil")
-		}
-
-		creates, updates := countSecretWrites(kubeClient.Actions())
-		if creates != 0 || updates != 0 {
-			t.Errorf("expected 0 Secret create/update actions on collision, got creates=%d updates=%d", creates, updates)
-		}
-		assertCollidingSecretEvent(t, recorder)
-	})
-
-	t.Run("unowned Secret collision returns error and emits CollidingSecret", func(t *testing.T) {
-		ctx := context.Background()
-		rc, _, kubeInf, routeInf := newTestRouteController()
-		recorder := record.NewFakeRecorder(10)
-		rc.recorder = recorder
-		kubeClient := rc.kubeClient.(*fake.Clientset)
-
-		route := &routev1.Route{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "test-route",
-				Namespace: "default",
-				UID:       "route-uid-6",
-				Annotations: map[string]string{
-					"kubernetes.io/tls-acme": "true",
-					api.AcmeSecretName:       "unowned-secret",
-				},
-			},
-			Spec: routev1.RouteSpec{
-				Host: "example.com",
-				TLS: &routev1.TLSConfig{
-					Certificate: "cert-pem",
-					Key:         "key-pem",
-				},
-			},
-		}
-		_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(route)
-
-		existingSecret := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "unowned-secret",
-				Namespace: "default",
-			},
-			Type: corev1.SecretTypeTLS,
-		}
-		_, _ = kubeClient.CoreV1().Secrets("default").Create(ctx, existingSecret, metav1.CreateOptions{})
-		_ = kubeInf.InformersForOrGlobal("default").Core().V1().Secrets().Informer().GetIndexer().Add(existingSecret)
-		kubeClient.ClearActions()
-
-		err := rc.syncRouteToSecret(ctx, "default/test-route")
-		if err == nil {
-			t.Fatalf("expected error on unowned Secret collision, got nil")
-		}
-
-		creates, updates := countSecretWrites(kubeClient.Actions())
-		if creates != 0 || updates != 0 {
-			t.Errorf("expected 0 Secret create/update actions on unowned Secret collision, got creates=%d updates=%d", creates, updates)
-		}
-		assertCollidingSecretEvent(t, recorder)
-	})
-
-	t.Run("wrong APIVersion controllerRef collision is rejected and emits CollidingSecret", func(t *testing.T) {
-		ctx := context.Background()
-		rc, _, kubeInf, routeInf := newTestRouteController()
-		recorder := record.NewFakeRecorder(10)
-		rc.recorder = recorder
-		kubeClient := rc.kubeClient.(*fake.Clientset)
-
-		route := &routev1.Route{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "test-route",
-				Namespace: "default",
-				UID:       "route-uid-7",
-				Annotations: map[string]string{
-					"kubernetes.io/tls-acme": "true",
-					api.AcmeSecretName:       "wrong-apiversion-secret",
-				},
-			},
-			Spec: routev1.RouteSpec{
-				Host: "example.com",
-				TLS: &routev1.TLSConfig{
-					Certificate: "cert-pem",
-					Key:         "key-pem",
-				},
-			},
-		}
-		_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(route)
-
-		existingSecret := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "wrong-apiversion-secret",
-				Namespace: "default",
-				OwnerReferences: []metav1.OwnerReference{
+			{
+				name:       "recreated Route with same name but different UID",
+				routeName:  "test-route",
+				routeUID:   "recreated-route-uid",
+				secretName: "recreated-route-secret",
+				ownerRefs: []metav1.OwnerReference{
 					{
-						APIVersion: "example.io/v1",
-						Kind:       "Route",
-						Name:       route.Name,
-						UID:        route.UID,
+						APIVersion: controllerKind.GroupVersion().String(),
+						Kind:       controllerKind.Kind,
+						Name:       "test-route",
+						UID:        "previous-route-uid",
 						Controller: &trueVal,
 					},
 				},
 			},
-			Type: corev1.SecretTypeTLS,
-		}
-		_, _ = kubeClient.CoreV1().Secrets("default").Create(ctx, existingSecret, metav1.CreateOptions{})
-		_ = kubeInf.InformersForOrGlobal("default").Core().V1().Secrets().Informer().GetIndexer().Add(existingSecret)
-		kubeClient.ClearActions()
-
-		err := rc.syncRouteToSecret(ctx, "default/test-route")
-		if err == nil {
-			t.Fatalf("expected error on wrong APIVersion controllerRef collision, got nil")
 		}
 
-		creates, updates := countSecretWrites(kubeClient.Actions())
-		if creates != 0 || updates != 0 {
-			t.Errorf("expected 0 Secret create/update actions on wrong APIVersion collision, got creates=%d updates=%d", creates, updates)
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				rc, _, kubeInf, routeInf := newTestRouteController()
+				recorder := record.NewFakeRecorder(10)
+				rc.recorder = recorder
+				kubeClient := rc.kubeClient.(*fake.Clientset)
+
+				for _, extra := range tc.extraRoutes {
+					_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(extra.DeepCopy())
+				}
+
+				route := &routev1.Route{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      tc.routeName,
+						Namespace: "default",
+						UID:       tc.routeUID,
+						Annotations: map[string]string{
+							"kubernetes.io/tls-acme": "true",
+							api.AcmeSecretName:       tc.secretName,
+						},
+					},
+					Spec: routev1.RouteSpec{
+						Host: "example.com",
+						TLS: &routev1.TLSConfig{
+							Certificate: "cert-pem",
+							Key:         "key-pem",
+						},
+					},
+				}
+				_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(route)
+
+				existingSecret := &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            tc.secretName,
+						Namespace:       "default",
+						OwnerReferences: tc.ownerRefs,
+					},
+					Type: corev1.SecretTypeTLS,
+					Data: tc.secretData,
+				}
+				_, _ = kubeClient.CoreV1().Secrets("default").Create(ctx, existingSecret, metav1.CreateOptions{})
+				_ = kubeInf.InformersForOrGlobal("default").Core().V1().Secrets().Informer().GetIndexer().Add(existingSecret)
+				kubeClient.ClearActions()
+
+				err := rc.syncRouteToSecret(ctx, "default/"+tc.routeName)
+				if err == nil {
+					t.Fatalf("expected error on %s, got nil", tc.name)
+				}
+
+				creates, updates := countSecretWrites(kubeClient.Actions())
+				if creates != 0 || updates != 0 {
+					t.Errorf("expected 0 Secret create/update actions on %s, got creates=%d updates=%d", tc.name, creates, updates)
+				}
+				assertCollidingSecretEvent(t, recorder)
+			})
 		}
-		assertCollidingSecretEvent(t, recorder)
 	})
 
 	t.Run("no-op update suppression and cert update preserving extra non-controller OwnerReference", func(t *testing.T) {
@@ -3040,6 +3077,99 @@ func TestSyncRouteToSecret(t *testing.T) {
 			t.Errorf("expected extra non-controller OwnerReference %+v to be preserved, got %+v", extraOwnerRef, updatedSecret.OwnerReferences)
 		}
 	})
+}
+
+func TestResolveControllerRef(t *testing.T) {
+	rc, _, _, routeInf := newTestRouteController()
+	trueVal := true
+
+	validRoute := &routev1.Route{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "valid-route",
+			Namespace: "default",
+			UID:       "valid-route-uid",
+		},
+	}
+	emptyUIDRoute := &routev1.Route{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "empty-uid-route",
+			Namespace: "default",
+			UID:       "",
+		},
+	}
+	_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(validRoute)
+	_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(emptyUIDRoute)
+
+	if got := rc.resolveControllerRef("default", nil); got != nil {
+		t.Errorf("expected nil for nil controllerRef, got %+v", got)
+	}
+
+	emptyUIDRef := &metav1.OwnerReference{
+		APIVersion: controllerKind.GroupVersion().String(),
+		Kind:       controllerKind.Kind,
+		Name:       emptyUIDRoute.Name,
+		UID:        "",
+		Controller: &trueVal,
+	}
+	if got := rc.resolveControllerRef("default", emptyUIDRef); got != nil {
+		t.Errorf("expected nil for empty controllerRef UID, got %+v", got)
+	}
+
+	wrongKindRef := &metav1.OwnerReference{
+		APIVersion: controllerKind.GroupVersion().String(),
+		Kind:       "Ingress",
+		Name:       validRoute.Name,
+		UID:        validRoute.UID,
+		Controller: &trueVal,
+	}
+	if got := rc.resolveControllerRef("default", wrongKindRef); got != nil {
+		t.Errorf("expected nil for non-Route Kind controllerRef, got %+v", got)
+	}
+
+	wrongAPIVersionRef := &metav1.OwnerReference{
+		APIVersion: "example.io/v1",
+		Kind:       controllerKind.Kind,
+		Name:       validRoute.Name,
+		UID:        validRoute.UID,
+		Controller: &trueVal,
+	}
+	if got := rc.resolveControllerRef("default", wrongAPIVersionRef); got != nil {
+		t.Errorf("expected nil for wrong APIVersion controllerRef, got %+v", got)
+	}
+
+	missingRouteRef := &metav1.OwnerReference{
+		APIVersion: controllerKind.GroupVersion().String(),
+		Kind:       controllerKind.Kind,
+		Name:       "missing-route",
+		UID:        "missing-route-uid",
+		Controller: &trueVal,
+	}
+	if got := rc.resolveControllerRef("default", missingRouteRef); got != nil {
+		t.Errorf("expected nil for missing Route controllerRef, got %+v", got)
+	}
+
+	mismatchedUIDRef := &metav1.OwnerReference{
+		APIVersion: controllerKind.GroupVersion().String(),
+		Kind:       controllerKind.Kind,
+		Name:       validRoute.Name,
+		UID:        "different-route-uid",
+		Controller: &trueVal,
+	}
+	if got := rc.resolveControllerRef("default", mismatchedUIDRef); got != nil {
+		t.Errorf("expected nil for mismatched Route UID controllerRef, got %+v", got)
+	}
+
+	validRef := &metav1.OwnerReference{
+		APIVersion: controllerKind.GroupVersion().String(),
+		Kind:       controllerKind.Kind,
+		Name:       validRoute.Name,
+		UID:        validRoute.UID,
+		Controller: &trueVal,
+	}
+	got := rc.resolveControllerRef("default", validRef)
+	if got == nil || got.UID != validRoute.UID {
+		t.Errorf("expected validRoute (UID=%q), got %+v", validRoute.UID, got)
+	}
 }
 
 func TestSync_ExposerErrorMessages(t *testing.T) {
