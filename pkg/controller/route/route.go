@@ -16,9 +16,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
-	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -28,6 +28,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	kapierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -386,9 +387,12 @@ func (rc *RouteController) deleteSecret(obj interface{}) {
 
 // resolveControllerRef returns the controller referenced by a ControllerRef,
 // or nil if the ControllerRef could not be resolved to a matching controller
-// of the correct Kind.
+// of the correct APIVersion, Kind, and UID.
 func (rc *RouteController) resolveControllerRef(namespace string, controllerRef *metav1.OwnerReference) *routev1.Route {
-	if controllerRef.Kind != controllerKind.Kind {
+	if controllerRef == nil ||
+		controllerRef.APIVersion != controllerKind.GroupVersion().String() ||
+		controllerRef.Kind != controllerKind.Kind ||
+		controllerRef.UID == "" {
 		return nil
 	}
 
@@ -476,6 +480,10 @@ func (rc *RouteController) getStatus(routeReadOnly *routev1.Route) (*api.Status,
 		}
 	}
 
+	if status.ProvisioningStatus.Failures < 0 {
+		status.ProvisioningStatus.Failures = 0
+	}
+
 	// TODO: verify it matches account hash
 
 	// TODO: verify status signature
@@ -484,28 +492,24 @@ func (rc *RouteController) getStatus(routeReadOnly *routev1.Route) (*api.Status,
 }
 
 func (rc *RouteController) updateStatus(ctx context.Context, routeReadOnly *routev1.Route, status *api.Status) error {
-	newRoute := routeReadOnly.DeepCopy()
+	meta := metav1.ObjectMeta{Generation: routeReadOnly.Generation}
 
-	err := setStatus(&newRoute.ObjectMeta, status)
+	err := setStatus(&meta, status)
 	if err != nil {
 		return fmt.Errorf("can't set status: %w", err)
 	}
 
-	if reflect.DeepEqual(newRoute.Annotations, routeReadOnly.Annotations) {
+	encoded := meta.Annotations[api.AcmeStatusAnnotation]
+	if encoded == routeReadOnly.Annotations[api.AcmeStatusAnnotation] {
 		return nil
 	}
 
-	klog.V(4).Infof("Updating status for Route %s/%s to %#v", newRoute.Namespace, newRoute.Name, status)
-
-	statusBytes, err := json.Marshal(status)
-	if err != nil {
-		return fmt.Errorf("can't marshal status for patch: %w", err)
-	}
+	klog.V(4).Infof("Updating status for Route %s/%s to %#v", routeReadOnly.Namespace, routeReadOnly.Name, status)
 
 	patchPayload := map[string]interface{}{
 		"metadata": map[string]interface{}{
 			"annotations": map[string]interface{}{
-				api.AcmeStatusAnnotation: string(statusBytes),
+				api.AcmeStatusAnnotation: encoded,
 			},
 		},
 	}
@@ -514,7 +518,7 @@ func (rc *RouteController) updateStatus(ctx context.Context, routeReadOnly *rout
 		return fmt.Errorf("can't marshal patch data: %w", err)
 	}
 
-	_, err = rc.routeClient.RouteV1().Routes(newRoute.Namespace).Patch(ctx, newRoute.Name, types.MergePatchType, patchData, metav1.PatchOptions{})
+	_, err = rc.routeClient.RouteV1().Routes(routeReadOnly.Namespace).Patch(ctx, routeReadOnly.Name, types.MergePatchType, patchData, metav1.PatchOptions{})
 	if err != nil {
 		return fmt.Errorf("can't update status: %w", err)
 	}
@@ -569,34 +573,33 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 	}
 
 	// TODO: Update status values e.g. for cert validity, next planned update range
-	backoff := time.Duration(0)
-	for i := 0; i < status.ProvisioningStatus.Failures; i++ {
-		backoff *= rc.certOrderBackoffInitial
-		if backoff >= rc.certOrderBackoffMax {
-			backoff = rc.certOrderBackoffMax
-			break
-		}
-	}
-	status.ProvisioningStatus.EarliestAttemptAt = status.ProvisioningStatus.StartedAt.Add(backoff)
+	setEarliestAttemptAt(&status.ProvisioningStatus, rc.certOrderBackoffInitial, rc.certOrderBackoffMax)
 
 	reason, requeueAfter, err := needsCertKey(time.Now(), routeReadOnly)
 	if err != nil {
 		return err
 	}
 
+	hasActiveOrder := status.ProvisioningStatus.OrderURI != "" &&
+		(status.ProvisioningStatus.OrderStatus == acme.StatusPending ||
+			status.ProvisioningStatus.OrderStatus == acme.StatusProcessing ||
+			status.ProvisioningStatus.OrderStatus == acme.StatusReady)
+
 	if len(reason) == 0 {
-		switch status.ProvisioningStatus.OrderStatus {
-		case acme.StatusPending, acme.StatusProcessing, acme.StatusReady:
+		if hasActiveOrder {
 			reason = "Continuing pending order"
-		default:
+		} else {
 			klog.V(4).Infof("Route %q doesn't need new certificate.", key)
 			if requeueAfter > 0 {
 				klog.V(4).Infof("Scheduling next renewal check for Route %q in %v", key, requeueAfter)
 				rc.queue.AddAfter(key, requeueAfter)
 			}
-			if status.ProvisioningStatus.OrderURI != "" || status.ProvisioningStatus.OrderStatus != "" {
+			if status.ProvisioningStatus.OrderURI != "" || status.ProvisioningStatus.OrderStatus != "" || status.ProvisioningStatus.Failures != 0 || status.ProvisioningStatus.OrderError != nil {
 				status.ProvisioningStatus.OrderURI = ""
 				status.ProvisioningStatus.OrderStatus = ""
+				status.ProvisioningStatus.Failures = 0
+				status.ProvisioningStatus.OrderError = nil
+				status.ProvisioningStatus.EarliestAttemptAt = time.Time{}
 				return rc.updateStatus(ctx, routeReadOnly, status)
 			}
 			return nil
@@ -606,18 +609,15 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 	klog.V(2).Infof("Route %q needs new certificate: %v", key, reason)
 
 	// We need new cert, clean the previous order if present
-	switch status.ProvisioningStatus.OrderStatus {
-	case "", acme.StatusValid:
-		status.ProvisioningStatus.OrderURI = ""
-		status.ProvisioningStatus.OrderStatus = ""
-
-	case acme.StatusInvalid, acme.StatusExpired, acme.StatusRevoked, acme.StatusDeactivated:
-		delay := time.Until(status.ProvisioningStatus.EarliestAttemptAt)
-		klog.Infof("route %s, now: %v, EarliestAttemptAt: %v, delay: %v", key, time.Now(), status.ProvisioningStatus.EarliestAttemptAt, delay)
-		if delay > 0 {
-			klog.V(2).Infof("Retrying validation for Route %s got rate limited, next attempt in %v", key, delay)
-			rc.queue.AddAfter(key, delay)
-			return rc.updateStatus(ctx, routeReadOnly, status)
+	if !hasActiveOrder {
+		if status.ProvisioningStatus.Failures > 0 && !status.ProvisioningStatus.EarliestAttemptAt.IsZero() {
+			delay := time.Until(status.ProvisioningStatus.EarliestAttemptAt)
+			klog.V(4).Infof("route %s, now: %v, EarliestAttemptAt: %v, delay: %v", key, time.Now(), status.ProvisioningStatus.EarliestAttemptAt, delay)
+			if delay > 0 {
+				klog.V(2).Infof("Retrying validation for Route %s got rate limited, next attempt in %v", key, delay)
+				rc.queue.AddAfter(key, delay)
+				return rc.updateStatus(ctx, routeReadOnly, status)
+			}
 		}
 
 		status.ProvisioningStatus.OrderURI = ""
@@ -670,7 +670,8 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 
 		// We need to store the order URI immediately to prevent loosing it on error.
 		// Updating the route will make it requeue.
-		status.ProvisioningStatus.StartedAt = time.Now()
+		status.ProvisioningStatus.StartedAt = time.Now().UTC()
+		setEarliestAttemptAt(&status.ProvisioningStatus, rc.certOrderBackoffInitial, rc.certOrderBackoffMax)
 		status.ProvisioningStatus.OrderURI = order.URI
 		status.ProvisioningStatus.OrderStatus = order.Status
 		return rc.updateStatus(ctx, routeReadOnly, status)
@@ -686,6 +687,8 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 		// The order URI doesn't exist. Delete OrderUri and update the status.
 		klog.Warningf("Route %q: Found invalid OrderURI %q, removing it.", key, status.ProvisioningStatus.OrderURI)
 		status.ProvisioningStatus.OrderURI = ""
+		status.ProvisioningStatus.OrderStatus = ""
+		recordOrderFailure(&status.ProvisioningStatus, rc.certOrderBackoffInitial, rc.certOrderBackoffMax)
 		return rc.updateStatus(ctx, routeReadOnly, status)
 	}
 	// TODO: acme or golang should fill in the value
@@ -733,7 +736,7 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 				return fmt.Errorf("route %q: unable to satisfy authorization %q for domain %q: no viable challenge type found in %v", key, authz.URI, domain, authz.Challenges)
 			}
 
-			klog.V(4).Infof("route %q: order %q: authz %q: challenge %q is in %q state", key, order.URI, authz.URI, authz.Status, challenge.Status)
+			klog.V(4).Infof("route %q: order %q: authz %q: challenge %q is in %q state", key, order.URI, authz.URI, challenge.URI, challenge.Status)
 
 			switch challenge.Status {
 			case acme.StatusPending:
@@ -818,7 +821,7 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 				if !ok {
 					return fmt.Errorf("exposer route %s/%s misses exposer id", exposerRoute.Namespace, exposerRoute.Name)
 				} else if exposerRouteID != id {
-					return fmt.Errorf("exposer route %s/%s id missmatch: expected %q, got %q", exposerRoute.Namespace, exposerRoute.Name, id, exposerRouteID)
+					return fmt.Errorf("exposer route %s/%s id mismatch: expected %q, got %q", exposerRoute.Namespace, exposerRoute.Name, id, exposerRouteID)
 				}
 
 				ownerRefToExposerRoute := metav1.OwnerReference{
@@ -864,15 +867,15 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 				}
 
 				if !metav1.IsControlledBy(exposerSecret, exposerRoute) {
-					return fmt.Errorf("secret %s/%s already exists and isn't owned by expúoser route %s/%s", exposerSecret.Namespace, exposerSecret.Name, exposerRoute.Namespace, exposerRoute.Name)
+					return fmt.Errorf("secret %s/%s already exists and isn't owned by exposer route %s/%s", exposerSecret.Namespace, exposerSecret.Name, exposerRoute.Namespace, exposerRoute.Name)
 				}
 
 				// Check the id to avoid collisions
 				exposerSecretID, ok := exposerSecret.Annotations[api.AcmeExposerID]
 				if !ok {
-					return fmt.Errorf("exposer secret %s/%s misses exposer id", exposerRoute.Namespace, exposerRoute.Name)
+					return fmt.Errorf("exposer secret %s/%s misses exposer id", exposerSecret.Namespace, exposerSecret.Name)
 				} else if exposerSecretID != id {
-					return fmt.Errorf("exposer secret %s/%s id missmatch: expected %q, got %q", exposerRoute.Namespace, exposerRoute.Name, id, exposerSecretID)
+					return fmt.Errorf("exposer secret %s/%s id mismatch: expected %q, got %q", exposerSecret.Namespace, exposerSecret.Name, id, exposerSecretID)
 				}
 
 				/*
@@ -993,9 +996,9 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 				// Check the id to avoid collisions
 				exposerRSID, ok := exposerRS.Annotations[api.AcmeExposerID]
 				if !ok {
-					return fmt.Errorf("exposer RS %s/%s misses exposer id", exposerRoute.Namespace, exposerRoute.Name)
+					return fmt.Errorf("exposer RS %s/%s misses exposer id", exposerRS.Namespace, exposerRS.Name)
 				} else if exposerRSID != id {
-					return fmt.Errorf("exposer RS %s/%s id missmatch: expected %q, got %q", exposerRoute.Namespace, exposerRoute.Name, id, exposerRSID)
+					return fmt.Errorf("exposer RS %s/%s id mismatch: expected %q, got %q", exposerRS.Namespace, exposerRS.Name, id, exposerRSID)
 				}
 
 				/*
@@ -1048,9 +1051,9 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 				// Check the id to avoid collisions
 				exposerServiceID, ok := exposerService.Annotations[api.AcmeExposerID]
 				if !ok {
-					return fmt.Errorf("exposer service %s/%s misses exposer id", exposerRoute.Namespace, exposerRoute.Name)
+					return fmt.Errorf("exposer service %s/%s misses exposer id", exposerService.Namespace, exposerService.Name)
 				} else if exposerServiceID != id {
-					return fmt.Errorf("exposer service %s/%s id missmatch: expected %q, got %q", exposerRoute.Namespace, exposerRoute.Name, id, exposerServiceID)
+					return fmt.Errorf("exposer service %s/%s id mismatch: expected %q, got %q", exposerService.Namespace, exposerService.Name, id, exposerServiceID)
 				}
 
 				// TODO: id admitted=false we should stop trying and report event
@@ -1108,7 +1111,7 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 		// TODO: backoff but capped at some reasonable time
 		rc.queue.AddAfter(key, 15*time.Second)
 
-		klog.V(4).Infof("Route %q: Order %q: Waiting to be validated by ACME server", key, order)
+		klog.V(4).Infof("Route %q: Order %q: Waiting to be validated by ACME server", key, order.URI)
 
 		return rc.updateStatus(ctx, routeReadOnly, status)
 
@@ -1152,6 +1155,7 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 		status.ProvisioningStatus.OrderStatus = acme.StatusValid
 		status.ProvisioningStatus.Failures = 0
 		status.ProvisioningStatus.OrderError = nil
+		status.ProvisioningStatus.EarliestAttemptAt = time.Time{}
 
 		// Use RetryOnConflict to prevent dropping the in-memory private key and
 		// burning Let's Encrypt rate limits on transient Kubernetes update conflicts.
@@ -1197,7 +1201,7 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 		klog.Warningf("Route %q: Order %q is Valid but we lack the private key. Restarting order.", key, order.URI)
 
 		if status.ProvisioningStatus.OrderStatus != previousOrderStatus {
-			status.ProvisioningStatus.Failures += 1
+			recordOrderFailure(&status.ProvisioningStatus, rc.certOrderBackoffInitial, rc.certOrderBackoffMax)
 		}
 
 		err = rc.CleanupExposerObjects(ctx, routeReadOnly)
@@ -1213,7 +1217,7 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 		rc.recorder.Eventf(routeReadOnly, corev1.EventTypeWarning, "AcmeFailedOrder", "Order %q for domain %q failed: %v", order.URI, routeReadOnly.Spec.Host, order.Error)
 
 		if status.ProvisioningStatus.OrderStatus != previousOrderStatus {
-			status.ProvisioningStatus.Failures += 1
+			recordOrderFailure(&status.ProvisioningStatus, rc.certOrderBackoffInitial, rc.certOrderBackoffMax)
 		}
 		err = rc.CleanupExposerObjects(ctx, routeReadOnly)
 		if err != nil {
@@ -1223,7 +1227,7 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 
 	case acme.StatusExpired, acme.StatusRevoked, acme.StatusDeactivated:
 		if status.ProvisioningStatus.OrderStatus != previousOrderStatus {
-			status.ProvisioningStatus.Failures += 1
+			recordOrderFailure(&status.ProvisioningStatus, rc.certOrderBackoffInitial, rc.certOrderBackoffMax)
 		}
 		err = rc.CleanupExposerObjects(ctx, routeReadOnly)
 		if err != nil {
@@ -1264,7 +1268,11 @@ func (rc *RouteController) syncRouteToSecret(ctx context.Context, key string) er
 		return nil
 	}
 
-	if routeReadOnly.Spec.TLS == nil {
+	if !util.IsManaged(routeReadOnly, rc.annotation) {
+		return nil
+	}
+
+	if routeReadOnly.Spec.TLS == nil || routeReadOnly.Spec.TLS.Certificate == "" || routeReadOnly.Spec.TLS.Key == "" {
 		return nil
 	}
 
@@ -1273,48 +1281,49 @@ func (rc *RouteController) syncRouteToSecret(ctx context.Context, key string) er
 		return nil
 	}
 
-	secretObjReadOnly, exists, err := rc.kubeInformersForNamespaces.InformersForOrGlobal(namespace).Core().V1().Secrets().Informer().GetIndexer().GetByKey(key)
+	secretReadOnly, err := rc.kubeInformersForNamespaces.InformersForOrGlobal(routeReadOnly.Namespace).Core().V1().Secrets().Lister().Secrets(routeReadOnly.Namespace).Get(secretName)
+	exists = true
 	if err != nil {
-		klog.Errorf("Fetching object with key %s from store failed with %v", key, err)
-		return err
+		if !kapierrors.IsNotFound(err) {
+			klog.Errorf("Fetching Secret %s/%s from store failed with %v", routeReadOnly.Namespace, secretName, err)
+			return err
+		}
+		exists = false
 	}
-	var secretReadOnly *corev1.Secret
+
 	var secret *corev1.Secret
 	if exists {
-		secretReadOnly = secretObjReadOnly.(*corev1.Secret)
-
 		controllerRef := metav1.GetControllerOf(secretReadOnly)
 		if controllerRef == nil {
 			rc.recorder.Eventf(routeReadOnly, corev1.EventTypeWarning, "CollidingSecret", "Can't sync certificates for Route %s/%s into Secret %s/%s because it already exists and isn't owned by the Route!", routeReadOnly.Namespace, routeReadOnly.Name, routeReadOnly.Namespace, secretName)
 			return fmt.Errorf("secret %s/%s already exists with no owner", secretReadOnly.Namespace, secretReadOnly.Name)
 		}
 		owningRoute := rc.resolveControllerRef(routeReadOnly.Namespace, controllerRef)
-		if owningRoute == nil {
+		if owningRoute == nil || routeReadOnly.UID == "" || owningRoute.UID != routeReadOnly.UID {
 			rc.recorder.Eventf(routeReadOnly, corev1.EventTypeWarning, "CollidingSecret", "Can't sync certificates for Route %s/%s into Secret %s/%s because it already exists and isn't owned by the Route!", routeReadOnly.Namespace, routeReadOnly.Name, routeReadOnly.Namespace, secretName)
 			return fmt.Errorf("secret %s/%s already exists and isn't owned by us", secretReadOnly.Namespace, secretReadOnly.Name)
 		}
 
 		secret = secretReadOnly.DeepCopy()
 	} else {
+		trueVal := true
 		secret = &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: secretName,
+				OwnerReferences: []metav1.OwnerReference{
+					{
+						APIVersion: controllerKind.GroupVersion().String(),
+						Kind:       controllerKind.Kind,
+						Name:       routeReadOnly.Name,
+						UID:        routeReadOnly.UID,
+						Controller: &trueVal,
+					},
+				},
 			},
 		}
 	}
 
 	secret.Type = corev1.SecretTypeTLS
-
-	trueVal := true
-	secret.OwnerReferences = []metav1.OwnerReference{
-		{
-			APIVersion: controllerKind.GroupVersion().String(),
-			Kind:       controllerKind.Kind,
-			Name:       routeReadOnly.Name,
-			UID:        routeReadOnly.UID,
-			Controller: &trueVal,
-		},
-	}
 
 	if secret.Data == nil {
 		secret.Data = make(map[string][]byte)
@@ -1328,7 +1337,7 @@ func (rc *RouteController) syncRouteToSecret(ctx context.Context, key string) er
 			return fmt.Errorf("can't create Secret %s/%s: %v", routeReadOnly.Namespace, secret.Name, err)
 		}
 	} else {
-		if !reflect.DeepEqual(secret, secretReadOnly) {
+		if !apiequality.Semantic.DeepEqual(secret, secretReadOnly) {
 			_, err = rc.kubeClient.CoreV1().Secrets(routeReadOnly.Namespace).Update(ctx, secret, metav1.UpdateOptions{})
 			if err != nil {
 				return fmt.Errorf("failed to update Secret %s/%s with TLS data: %v", routeReadOnly.Namespace, secret.Name, err)
@@ -1453,12 +1462,49 @@ func getTemporaryName(key string) string {
 	return fmt.Sprintf("exposer-%s", strings.ToLower(base32.HexEncoding.WithPadding(base32.NoPadding).EncodeToString(sum[:])))
 }
 
+func orderBackoff(failures int, initial, max time.Duration) time.Duration {
+	if failures <= 0 || initial <= 0 || max <= 0 {
+		return 0
+	}
+	backoff := initial
+	if backoff >= max {
+		return max
+	}
+	for i := 1; i < failures; i++ {
+		if backoff > max/2 {
+			return max
+		}
+		backoff *= 2
+	}
+	return backoff
+}
+
+func setEarliestAttemptAt(ps *api.CertProvisioningStatus, initial, max time.Duration) {
+	if ps.Failures <= 0 || ps.StartedAt.IsZero() {
+		ps.EarliestAttemptAt = time.Time{}
+		return
+	}
+	ps.StartedAt = ps.StartedAt.UTC()
+	ps.EarliestAttemptAt = ps.StartedAt.Add(orderBackoff(ps.Failures, initial, max))
+}
+
+func recordOrderFailure(ps *api.CertProvisioningStatus, initial, max time.Duration) {
+	if ps.Failures < math.MaxInt {
+		ps.Failures++
+	}
+	if ps.StartedAt.IsZero() {
+		ps.StartedAt = time.Now().UTC()
+	}
+	setEarliestAttemptAt(ps, initial, max)
+}
+
 func setStatus(obj *metav1.ObjectMeta, status *api.Status) error {
-	status.ObservedGeneration = obj.Generation
+	s := *status
+	s.ObservedGeneration = obj.Generation
 
 	// TODO: sign the status
 
-	bytes, err := yaml.Marshal(status)
+	bytes, err := json.Marshal(&s)
 	if err != nil {
 		return fmt.Errorf("can't encode status annotation: %v", err)
 	}

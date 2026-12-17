@@ -105,6 +105,16 @@ oc create rolebinding openshift-acme --role=openshift-acme --serviceaccount="$( 
 oc create rolebinding openshift-acme-leaderelection --role=openshift-acme-leaderelection --serviceaccount="$( oc project -q ):openshift-acme" -n "$( oc project -q )"
 ```
 
+## Deployment defaults
+
+All `deploy/*/deployment.yaml` manifests ship with the following defaults:
+
+- **Log verbosity:** `--loglevel=3` across all deployment modes.
+- **Container resources:** Tiered requests and limits maintaining 5:1 CPU and 4:1 memory ratios for OpenShift `LimitRange` `maxLimitRequestRatio` compatibility:
+  - `single-namespace` and `specific-namespaces`: `100m` CPU / `64Mi` memory requests, `500m` CPU / `256Mi` memory limits.
+  - `cluster-wide`: `100m` CPU / `128Mi` memory requests, `500m` CPU / `512Mi` memory limits (higher memory allocation for cluster-wide informer caches).
+- **Writable `/tmp` cap:** The `/tmp` `emptyDir` volume sets `sizeLimit: 64Mi` across all three deployment modes.
+
 ## Least-privilege framing
 
 The RBAC in all three modes is **namespace-scoped, not resource-level least-privileged**. Every mode grants unscoped full CRUD (`create/get/list/watch/update/patch/delete`) on `secrets` and `configmaps` within whatever namespace(s) the Role/ClusterRole applies to — some of those verbs (e.g. `delete`, `watch` on `configmaps`) are broader than what the controller code actually exercises for a given resource. specific-namespaces and single-namespace bound this to one or a handful of namespaces you control; cluster-wide grants it across every namespace in the cluster and is the largest blast radius of the three. Don't describe any of these modes as "least-privileged" without that qualifier — the real privilege boundary here is the namespace, not the resource or verb.

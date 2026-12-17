@@ -15,12 +15,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +32,7 @@ import (
 	kubeinformers "github.com/gordon-code/openshift-acme/pkg/machinery/informers/kube"
 	routeinformers "github.com/gordon-code/openshift-acme/pkg/machinery/informers/route"
 	routeclientset "github.com/openshift/client-go/route/clientset/versioned/fake"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -42,6 +45,7 @@ import (
 	utilvalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes/fake"
 	coretesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 
@@ -920,6 +924,228 @@ func TestUpdateStatus_MergePatch(t *testing.T) {
 	}
 }
 
+func TestSetStatus_CompactJSON(t *testing.T) {
+	status := &api.Status{
+		ObservedGeneration: 2,
+		ProvisioningStatus: api.CertProvisioningStatus{
+			OrderURI:    "https://acme.example/order/1",
+			OrderStatus: "pending",
+		},
+	}
+	obj := metav1.ObjectMeta{
+		Name:       "test-route",
+		Namespace:  "default",
+		Generation: 7,
+	}
+
+	if err := setStatus(&obj, status); err != nil {
+		t.Fatalf("setStatus failed: %v", err)
+	}
+
+	if status.ObservedGeneration != 2 {
+		t.Errorf("expected caller status.ObservedGeneration to remain 2, got %d", status.ObservedGeneration)
+	}
+
+	ann, ok := obj.Annotations[api.AcmeStatusAnnotation]
+	if !ok || ann == "" {
+		t.Fatalf("expected %q annotation to be populated", api.AcmeStatusAnnotation)
+	}
+	if !json.Valid([]byte(ann)) {
+		t.Fatalf("expected valid JSON in status annotation, got %q", ann)
+	}
+	if strings.Contains(ann, "\n") {
+		t.Errorf("expected single-line compact JSON without newlines, got %q", ann)
+	}
+	if strings.Contains(ann, "0001-01-01T00:00:00Z") {
+		t.Errorf("expected zero time.Time fields to be omitted, got %q", ann)
+	}
+	if strings.Contains(ann, "startedAt") || strings.Contains(ann, "earliestAttemptAt") {
+		t.Errorf("expected zero startedAt and earliestAttemptAt keys to be omitted, got %q", ann)
+	}
+
+	var decoded api.Status
+	if err := json.Unmarshal([]byte(ann), &decoded); err != nil {
+		t.Fatalf("failed to unmarshal status annotation: %v", err)
+	}
+	if decoded.ObservedGeneration != 7 {
+		t.Errorf("expected serialized observedGeneration 7, got %d", decoded.ObservedGeneration)
+	}
+	if decoded.ProvisioningStatus.OrderURI != status.ProvisioningStatus.OrderURI {
+		t.Errorf("expected serialized orderURI %q, got %q", status.ProvisioningStatus.OrderURI, decoded.ProvisioningStatus.OrderURI)
+	}
+}
+
+func TestUpdateStatus_NoOpWhenUnchanged(t *testing.T) {
+	ctx := context.Background()
+	startedAt := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("compact JSON unchanged records zero patch actions", func(t *testing.T) {
+		rc, routeClient, _, _ := newTestRouteController()
+		status := &api.Status{
+			ProvisioningStatus: api.CertProvisioningStatus{
+				StartedAt:   startedAt,
+				OrderURI:    "https://acme.example/order/1",
+				OrderStatus: "pending",
+			},
+		}
+		route := &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "test-route",
+				Namespace:  "default",
+				Generation: 3,
+			},
+		}
+		if err := setStatus(&route.ObjectMeta, status); err != nil {
+			t.Fatalf("setStatus failed: %v", err)
+		}
+		_, _ = routeClient.RouteV1().Routes("default").Create(ctx, route, metav1.CreateOptions{})
+		routeClient.ClearActions()
+
+		if err := rc.updateStatus(ctx, route, status); err != nil {
+			t.Fatalf("updateStatus failed: %v", err)
+		}
+
+		for _, action := range routeClient.Actions() {
+			if action.GetVerb() == "patch" {
+				t.Errorf("expected 0 patch actions when status annotation is unchanged, got patch: %#v", action)
+			}
+		}
+	})
+
+	t.Run("legacy multi-line YAML migrates to compact JSON with one patch", func(t *testing.T) {
+		rc, routeClient, _, _ := newTestRouteController()
+		legacyYAML := "observedGeneration: 3\nprovisioningStatus:\n  orderStatus: pending\n  orderURI: https://acme.example/order/1\n  startedAt: \"2026-04-01T12:00:00Z\"\n"
+		route := &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "test-route",
+				Namespace:  "default",
+				Generation: 3,
+				Annotations: map[string]string{
+					api.AcmeStatusAnnotation: legacyYAML,
+				},
+			},
+		}
+		status, err := rc.getStatus(route)
+		if err != nil {
+			t.Fatalf("getStatus failed: %v", err)
+		}
+
+		_, _ = routeClient.RouteV1().Routes("default").Create(ctx, route, metav1.CreateOptions{})
+		routeClient.ClearActions()
+
+		if err := rc.updateStatus(ctx, route, status); err != nil {
+			t.Fatalf("updateStatus failed: %v", err)
+		}
+
+		var patchActions []coretesting.PatchAction
+		for _, action := range routeClient.Actions() {
+			if action.GetVerb() == "patch" {
+				patchActions = append(patchActions, action.(coretesting.PatchAction))
+			}
+		}
+		if len(patchActions) != 1 {
+			t.Fatalf("expected 1 patch action migrating legacy YAML to compact JSON, got %d", len(patchActions))
+		}
+
+		var payload struct {
+			Metadata struct {
+				Annotations map[string]string `json:"annotations"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal(patchActions[0].GetPatch(), &payload); err != nil {
+			t.Fatalf("failed to unmarshal patch payload: %v", err)
+		}
+		patchedAnn := payload.Metadata.Annotations[api.AcmeStatusAnnotation]
+		if !json.Valid([]byte(patchedAnn)) {
+			t.Errorf("expected patched annotation to be valid JSON, got %q", patchedAnn)
+		}
+		if strings.Contains(patchedAnn, "\n") {
+			t.Errorf("expected patched annotation to be single-line compact JSON, got %q", patchedAnn)
+		}
+	})
+}
+
+func TestGetStatus_LegacyYAMLAndJSON(t *testing.T) {
+	startedAt := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	earliestAttemptAt := time.Date(2026, 4, 1, 12, 5, 0, 0, time.UTC)
+
+	expectedPopulated := &api.Status{
+		ObservedGeneration: 4,
+		ProvisioningStatus: api.CertProvisioningStatus{
+			StartedAt:         startedAt,
+			EarliestAttemptAt: earliestAttemptAt,
+			Failures:          2,
+			OrderURI:          "https://acme.example/order/42",
+			OrderStatus:       "invalid",
+			AccountHash:       "acct-hash-1",
+		},
+	}
+
+	legacyYAML := `observedGeneration: 4
+provisioningStatus:
+  accountHash: acct-hash-1
+  earliestAttemptAt: "2026-04-01T12:05:00Z"
+  failures: 2
+  orderStatus: invalid
+  orderURI: https://acme.example/order/42
+  startedAt: "2026-04-01T12:00:00Z"
+`
+	compactJSON := `{"observedGeneration":4,"provisioningStatus":{"startedAt":"2026-04-01T12:00:00Z","earliestAttemptAt":"2026-04-01T12:05:00Z","failures":2,"orderURI":"https://acme.example/order/42","orderStatus":"invalid","accountHash":"acct-hash-1"}}`
+
+	tt := []struct {
+		name        string
+		annotations map[string]string
+		expected    *api.Status
+	}{
+		{
+			name: "legacy multi-line YAML",
+			annotations: map[string]string{
+				api.AcmeStatusAnnotation: legacyYAML,
+			},
+			expected: expectedPopulated,
+		},
+		{
+			name: "compact JSON",
+			annotations: map[string]string{
+				api.AcmeStatusAnnotation: compactJSON,
+			},
+			expected: expectedPopulated,
+		},
+		{
+			name: "empty annotation",
+			annotations: map[string]string{
+				api.AcmeStatusAnnotation: "",
+			},
+			expected: &api.Status{},
+		},
+		{
+			name:        "nil annotations",
+			annotations: nil,
+			expected:    &api.Status{},
+		},
+	}
+
+	rc, _, _, _ := newTestRouteController()
+	for _, tc := range tt {
+		t.Run(tc.name, func(t *testing.T) {
+			route := &routev1.Route{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "test-route",
+					Namespace:   "default",
+					Annotations: tc.annotations,
+				},
+			}
+			got, err := rc.getStatus(route)
+			if err != nil {
+				t.Fatalf("getStatus failed: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.expected) {
+				t.Errorf("decoded status mismatch:\n got: %#v\nwant: %#v", got, tc.expected)
+			}
+		})
+	}
+}
+
 type recordingRateLimitingQueue struct {
 	workqueue.TypedRateLimitingInterface[string]
 	addedAfter map[string]time.Duration
@@ -1682,6 +1908,10 @@ acmeCertIssuer:
 	if statusAfterCert.ProvisioningStatus.Failures != 0 {
 		t.Errorf("expected Failures to be reset to 0 after successful issuance, got %d", statusAfterCert.ProvisioningStatus.Failures)
 	}
+	updatedStatusAnn := updatedRoute.Annotations[api.AcmeStatusAnnotation]
+	if !json.Valid([]byte(updatedStatusAnn)) || strings.Contains(updatedStatusAnn, "\n") {
+		t.Errorf("expected updatedRoute status annotation to be single-line compact JSON, got %q", updatedStatusAnn)
+	}
 
 	// 2. Subsequent sync (triggered by the Route Update watch event) must NOT re-query the ACME
 	// order or hit the orphaned-Valid-order path; it should clear OrderURI/OrderStatus and schedule
@@ -1713,4 +1943,1620 @@ acmeCertIssuer:
 	if finalStatus.ProvisioningStatus.Failures != 0 {
 		t.Errorf("expected Failures to remain 0 on settled Route, got %d", finalStatus.ProvisioningStatus.Failures)
 	}
+	finalStatusAnn := finalRoute.Annotations[api.AcmeStatusAnnotation]
+	if !json.Valid([]byte(finalStatusAnn)) || strings.Contains(finalStatusAnn, "\n") {
+		t.Errorf("expected finalRoute status annotation to be single-line compact JSON, got %q", finalStatusAnn)
+	}
+}
+
+func TestOrderBackoff(t *testing.T) {
+	const (
+		initial = 5 * time.Minute
+		max     = 24 * time.Hour
+	)
+
+	tt := []struct {
+		name     string
+		failures int
+		initial  time.Duration
+		max      time.Duration
+		want     time.Duration
+	}{
+		{name: "negative failures", failures: -5, initial: initial, max: max, want: 0},
+		{name: "zero failures", failures: 0, initial: initial, max: max, want: 0},
+		{name: "one failure", failures: 1, initial: initial, max: max, want: 5 * time.Minute},
+		{name: "two failures", failures: 2, initial: initial, max: max, want: 10 * time.Minute},
+		{name: "three failures", failures: 3, initial: initial, max: max, want: 20 * time.Minute},
+		{name: "four failures", failures: 4, initial: initial, max: max, want: 40 * time.Minute},
+		{name: "63 failures caps at max", failures: 63, initial: initial, max: max, want: max},
+		{name: "1000 failures caps at max", failures: 1000, initial: initial, max: max, want: max},
+		{name: "math.MaxInt failures caps at max without overflow", failures: math.MaxInt, initial: initial, max: max, want: max},
+		{name: "math.MaxInt failures with MaxInt64 cap", failures: math.MaxInt, initial: time.Nanosecond, max: time.Duration(math.MaxInt64), want: time.Duration(math.MaxInt64)},
+		{name: "zero initial returns 0", failures: 2, initial: 0, max: max, want: 0},
+		{name: "negative initial returns 0", failures: 2, initial: -time.Second, max: max, want: 0},
+		{name: "zero max returns 0", failures: 2, initial: initial, max: 0, want: 0},
+		{name: "negative max returns 0", failures: 2, initial: initial, max: -time.Second, want: 0},
+		{name: "initial greater than max caps at max", failures: 1, initial: 2 * time.Hour, max: time.Hour, want: time.Hour},
+	}
+
+	for _, tc := range tt {
+		t.Run(tc.name, func(t *testing.T) {
+			got := orderBackoff(tc.failures, tc.initial, tc.max)
+			if got != tc.want {
+				t.Errorf("orderBackoff(%d, %v, %v) = %v, want %v", tc.failures, tc.initial, tc.max, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSync_OrderBackoffGating(t *testing.T) {
+	key, err := rsa.GenerateKey(cryptorand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("failed to generate RSA key: %v", err)
+	}
+	keyPem := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+
+	setupController := func(t *testing.T, serverURL string) (*RouteController, *routeclientset.Clientset, routeinformers.Interface, *recordingRateLimitingQueue) {
+		t.Helper()
+		rc, routeClient, kubeInf, routeInf := newTestRouteController()
+		rc.certOrderBackoffInitial = 5 * time.Minute
+		rc.certOrderBackoffMax = 24 * time.Hour
+		recorderQueue := &recordingRateLimitingQueue{
+			TypedRateLimitingInterface: rc.queue,
+			addedAfter:                 make(map[string]time.Duration),
+		}
+		rc.queue = recorderQueue
+
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-issuer",
+				Namespace: "default",
+			},
+			Data: map[string]string{
+				"cert-issuer.types.acme.openshift.io": `type: ACME
+secretName: letsencrypt-live
+acmeCertIssuer:
+  directoryURL: ` + serverURL + `/directory`,
+			},
+		}
+		_ = kubeInf.InformersForOrGlobal("default").Core().V1().ConfigMaps().Informer().GetIndexer().Add(cm)
+
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "letsencrypt-live",
+				Namespace: "default",
+			},
+			Data: map[string][]byte{
+				corev1.TLSCertKey:       []byte(serverURL),
+				corev1.TLSPrivateKeyKey: keyPem,
+			},
+		}
+		_ = kubeInf.InformersForOrGlobal("default").Core().V1().Secrets().Informer().GetIndexer().Add(secret)
+
+		return rc, routeClient, routeInf, recorderQueue
+	}
+
+	makeRoute := func(name string, status *api.Status, tls *routev1.TLSConfig) *routev1.Route {
+		r := &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				UID:       types.UID(name + "-uid"),
+				Annotations: map[string]string{
+					"kubernetes.io/tls-acme":             "true",
+					"acme.openshift.io/cert-issuer-name": "test-issuer",
+				},
+			},
+			Spec: routev1.RouteSpec{
+				Host: "example.com",
+				TLS:  tls,
+			},
+			Status: routev1.RouteStatus{
+				Ingress: []routev1.RouteIngress{
+					{
+						Conditions: []routev1.RouteIngressCondition{
+							{
+								Type:   routev1.RouteAdmitted,
+								Status: corev1.ConditionTrue,
+							},
+						},
+					},
+				},
+			},
+		}
+		if status != nil {
+			if err := setStatus(&r.ObjectMeta, status); err != nil {
+				t.Fatalf("setStatus failed: %v", err)
+			}
+		}
+		return r
+	}
+
+	seedRoute := func(ctx context.Context, routeClient *routeclientset.Clientset, routeInf routeinformers.Interface, r *routev1.Route) {
+		_, _ = routeClient.RouteV1().Routes(r.Namespace).Create(ctx, r, metav1.CreateOptions{})
+		_ = routeInf.InformersForOrGlobal(r.Namespace).Route().V1().Routes().Informer().GetIndexer().Add(r)
+	}
+
+	t.Run("active backoff gates non-active statuses without ACME calls and preserves OrderURI/OrderStatus", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			orderURI    string
+			orderStatus string
+		}{
+			{name: "StatusInvalid", orderURI: "https://acme.example/order/1", orderStatus: acme.StatusInvalid},
+			{name: "StatusExpired", orderURI: "https://acme.example/order/2", orderStatus: acme.StatusExpired},
+			{name: "StatusRevoked", orderURI: "https://acme.example/order/3", orderStatus: acme.StatusRevoked},
+			{name: "StatusDeactivated", orderURI: "https://acme.example/order/4", orderStatus: acme.StatusDeactivated},
+			{name: "orphaned StatusValid", orderURI: "https://acme.example/order/5", orderStatus: acme.StatusValid},
+			{name: "empty OrderStatus with Failures > 0", orderURI: "", orderStatus: ""},
+			{name: "stale pending OrderStatus with empty OrderURI", orderURI: "", orderStatus: acme.StatusPending},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				var acmeCalls atomic.Int32
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					acmeCalls.Add(1)
+					w.WriteHeader(http.StatusInternalServerError)
+				}))
+				defer ts.Close()
+
+				rc, routeClient, routeInf, recorderQueue := setupController(t, ts.URL)
+				route := makeRoute("test-route", &api.Status{
+					ProvisioningStatus: api.CertProvisioningStatus{
+						StartedAt:   time.Now().UTC(),
+						Failures:    1,
+						OrderURI:    tc.orderURI,
+						OrderStatus: tc.orderStatus,
+					},
+				}, nil)
+				seedRoute(ctx, routeClient, routeInf, route)
+
+				if err := rc.sync(ctx, "default/test-route"); err != nil {
+					t.Fatalf("expected nil error when rate-limited, got: %v", err)
+				}
+				if gotCalls := acmeCalls.Load(); gotCalls != 0 {
+					t.Errorf("expected 0 ACME HTTP calls when gated, got %d", gotCalls)
+				}
+				delay, ok := recorderQueue.addedAfter["default/test-route"]
+				if !ok || delay <= 0 {
+					t.Errorf("expected queue.AddAfter > 0 when gated, got ok=%v delay=%v", ok, delay)
+				}
+
+				gotRoute, err := routeClient.RouteV1().Routes("default").Get(ctx, "test-route", metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("failed to get route: %v", err)
+				}
+				gotStatus, err := rc.getStatus(gotRoute)
+				if err != nil {
+					t.Fatalf("getStatus failed: %v", err)
+				}
+				if gotStatus.ProvisioningStatus.OrderURI != tc.orderURI || gotStatus.ProvisioningStatus.OrderStatus != tc.orderStatus {
+					t.Errorf("expected OrderURI=%q OrderStatus=%q to be preserved while rate-limited, got OrderURI=%q OrderStatus=%q",
+						tc.orderURI, tc.orderStatus, gotStatus.ProvisioningStatus.OrderURI, gotStatus.ProvisioningStatus.OrderStatus)
+				}
+			})
+		}
+	})
+
+	t.Run("in-flight StatusPending with non-empty OrderURI and Failures > 0 is not gated", func(t *testing.T) {
+		ctx := context.Background()
+		var getOrderCalls atomic.Int32
+		var ts *httptest.Server
+		ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Replay-Nonce", "test-nonce")
+			switch r.URL.Path {
+			case "/directory":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"newNonce":%q,"newAccount":%q,"newOrder":%q}`, ts.URL+"/new-nonce", ts.URL+"/new-account", ts.URL+"/new-order")
+			case "/new-nonce":
+				w.WriteHeader(http.StatusNoContent)
+			case "/order/1":
+				getOrderCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"status":"pending","authorizations":[]}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+
+		rc, routeClient, routeInf, recorderQueue := setupController(t, ts.URL)
+		route := makeRoute("test-route", &api.Status{
+			ProvisioningStatus: api.CertProvisioningStatus{
+				StartedAt:   time.Now().UTC(),
+				Failures:    2,
+				OrderURI:    ts.URL + "/order/1",
+				OrderStatus: acme.StatusPending,
+			},
+		}, nil)
+		seedRoute(ctx, routeClient, routeInf, route)
+
+		if err := rc.sync(ctx, "default/test-route"); err != nil {
+			t.Fatalf("sync failed: %v", err)
+		}
+		if gotCalls := getOrderCalls.Load(); gotCalls != 1 {
+			t.Errorf("expected active pending order to reach GetOrder (1 call), got %d", gotCalls)
+		}
+		if delay, ok := recorderQueue.addedAfter["default/test-route"]; ok {
+			t.Errorf("expected active pending order not to be backoff-gated, got AddAfter %v", delay)
+		}
+	})
+
+	t.Run("failure transitions persist failures, StartedAt, EarliestAttemptAt in one PATCH and gate subsequent sync", func(t *testing.T) {
+		cases := []struct {
+			name            string
+			serverStatus    string
+			initialFailures int
+			initialStarted  time.Time
+			wantFailures    int
+			wantClearedURI  bool
+		}{
+			{
+				name:            "orphaned StatusValid increments Failures and clears OrderURI/OrderStatus",
+				serverStatus:    acme.StatusValid,
+				initialFailures: 0,
+				initialStarted:  time.Now().UTC().Add(-10 * time.Second).Truncate(time.Second),
+				wantFailures:    1,
+				wantClearedURI:  true,
+			},
+			{
+				name:            "StatusInvalid with zero StartedAt initializes StartedAt and sets EarliestAttemptAt",
+				serverStatus:    acme.StatusInvalid,
+				initialFailures: 1,
+				initialStarted:  time.Time{},
+				wantFailures:    2,
+				wantClearedURI:  false,
+			},
+			{
+				name:            "StatusInvalid with math.MaxInt saturates Failures without wrapping negative",
+				serverStatus:    acme.StatusInvalid,
+				initialFailures: math.MaxInt,
+				initialStarted:  time.Now().UTC().Add(-10 * time.Second).Truncate(time.Second),
+				wantFailures:    math.MaxInt,
+				wantClearedURI:  false,
+			},
+			{
+				name:            "StatusExpired records failure",
+				serverStatus:    acme.StatusExpired,
+				initialFailures: 2,
+				initialStarted:  time.Now().UTC().Add(-10 * time.Second).Truncate(time.Second),
+				wantFailures:    3,
+				wantClearedURI:  false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				var newOrderCalls atomic.Int32
+				var ts *httptest.Server
+				ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Replay-Nonce", "test-nonce")
+					switch r.URL.Path {
+					case "/directory":
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = fmt.Fprintf(w, `{"newNonce":%q,"newAccount":%q,"newOrder":%q}`, ts.URL+"/new-nonce", ts.URL+"/new-account", ts.URL+"/new-order")
+					case "/new-nonce":
+						w.WriteHeader(http.StatusNoContent)
+					case "/new-order":
+						newOrderCalls.Add(1)
+						w.Header().Set("Location", ts.URL+"/order/new")
+						w.WriteHeader(http.StatusCreated)
+						_, _ = w.Write([]byte(`{"status":"pending","authorizations":[]}`))
+					case "/order/1":
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = fmt.Fprintf(w, `{"status":%q}`, tc.serverStatus)
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				defer ts.Close()
+
+				rc, routeClient, routeInf, recorderQueue := setupController(t, ts.URL)
+				route := makeRoute("test-route", &api.Status{
+					ProvisioningStatus: api.CertProvisioningStatus{
+						StartedAt:   tc.initialStarted,
+						Failures:    tc.initialFailures,
+						OrderURI:    ts.URL + "/order/1",
+						OrderStatus: acme.StatusPending,
+					},
+				}, nil)
+				seedRoute(ctx, routeClient, routeInf, route)
+				routeClient.ClearActions()
+
+				if err := rc.sync(ctx, "default/test-route"); err != nil {
+					t.Fatalf("first sync failed: %v", err)
+				}
+
+				var patchCount int
+				for _, action := range routeClient.Actions() {
+					if action.GetVerb() == "patch" {
+						patchCount++
+					}
+				}
+				if patchCount != 1 {
+					t.Errorf("expected 1 PATCH action on failure transition, got %d", patchCount)
+				}
+
+				updatedRoute, err := routeClient.RouteV1().Routes("default").Get(ctx, "test-route", metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("failed to get updated route: %v", err)
+				}
+				gotStatus, err := rc.getStatus(updatedRoute)
+				if err != nil {
+					t.Fatalf("getStatus failed: %v", err)
+				}
+				if gotStatus.ProvisioningStatus.Failures != tc.wantFailures {
+					t.Errorf("Failures = %d, want %d", gotStatus.ProvisioningStatus.Failures, tc.wantFailures)
+				}
+				if gotStatus.ProvisioningStatus.StartedAt.IsZero() {
+					t.Errorf("expected StartedAt to be populated, got zero")
+				}
+				wantBackoff := orderBackoff(tc.wantFailures, rc.certOrderBackoffInitial, rc.certOrderBackoffMax)
+				wantEarliest := gotStatus.ProvisioningStatus.StartedAt.UTC().Add(wantBackoff)
+				if !gotStatus.ProvisioningStatus.EarliestAttemptAt.Equal(wantEarliest) {
+					t.Errorf("EarliestAttemptAt = %v, want %v", gotStatus.ProvisioningStatus.EarliestAttemptAt, wantEarliest)
+				}
+				if tc.wantClearedURI {
+					if gotStatus.ProvisioningStatus.OrderURI != "" || gotStatus.ProvisioningStatus.OrderStatus != "" {
+						t.Errorf("expected OrderURI and OrderStatus to be cleared for orphaned valid order, got OrderURI=%q OrderStatus=%q",
+							gotStatus.ProvisioningStatus.OrderURI, gotStatus.ProvisioningStatus.OrderStatus)
+					}
+				}
+
+				// Immediate next sync must be gated via AddAfter > 0 with 0 AuthorizeOrder calls
+				_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Update(updatedRoute)
+				recorderQueue.addedAfter = make(map[string]time.Duration)
+				newOrderCallsBefore := newOrderCalls.Load()
+				if err := rc.sync(ctx, "default/test-route"); err != nil {
+					t.Fatalf("second sync failed: %v", err)
+				}
+				if gotCalls := newOrderCalls.Load(); gotCalls != newOrderCallsBefore {
+					t.Errorf("expected 0 AuthorizeOrder calls on immediate subsequent sync, got %d", gotCalls-newOrderCallsBefore)
+				}
+				if delay, ok := recorderQueue.addedAfter["default/test-route"]; !ok || delay <= 0 {
+					t.Errorf("expected immediate subsequent sync to schedule queue.AddAfter > 0, got ok=%v delay=%v", ok, delay)
+				}
+			})
+		}
+	})
+
+	t.Run("backoff elapsed clears old order and creates new order with updated EarliestAttemptAt", func(t *testing.T) {
+		ctx := context.Background()
+		var authorizeCalls atomic.Int32
+		var ts *httptest.Server
+		ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Replay-Nonce", "test-nonce")
+			switch r.URL.Path {
+			case "/directory":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"newNonce":%q,"newAccount":%q,"newOrder":%q}`, ts.URL+"/new-nonce", ts.URL+"/new-account", ts.URL+"/new-order")
+			case "/new-nonce":
+				w.WriteHeader(http.StatusNoContent)
+			case "/new-account":
+				w.Header().Set("Location", ts.URL+"/account/1")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"status":"valid"}`))
+			case "/new-order":
+				authorizeCalls.Add(1)
+				w.Header().Set("Location", ts.URL+"/order/new")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, `{"status":"pending","authorizations":[%q]}`, ts.URL+"/authz/1")
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+
+		rc, routeClient, routeInf, _ := setupController(t, ts.URL)
+		// Failures == 3 -> orderBackoff(3, 5m, 24h) == 20m; StartedAt 25m ago means backoff elapsed
+		oldStartedAt := time.Now().UTC().Add(-25 * time.Minute)
+		route := makeRoute("test-route", &api.Status{
+			ProvisioningStatus: api.CertProvisioningStatus{
+				StartedAt:   oldStartedAt,
+				Failures:    3,
+				OrderURI:    ts.URL + "/order/old",
+				OrderStatus: acme.StatusInvalid,
+			},
+		}, nil)
+		seedRoute(ctx, routeClient, routeInf, route)
+
+		if err := rc.sync(ctx, "default/test-route"); err != nil {
+			t.Fatalf("sync failed: %v", err)
+		}
+		if gotCalls := authorizeCalls.Load(); gotCalls != 1 {
+			t.Errorf("expected 1 AuthorizeOrder call once backoff elapsed, got %d", gotCalls)
+		}
+
+		updatedRoute, err := routeClient.RouteV1().Routes("default").Get(ctx, "test-route", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("failed to get updated route: %v", err)
+		}
+		gotStatus, err := rc.getStatus(updatedRoute)
+		if err != nil {
+			t.Fatalf("getStatus failed: %v", err)
+		}
+		if gotStatus.ProvisioningStatus.OrderURI != ts.URL+"/order/new" {
+			t.Errorf("OrderURI = %q, want %q", gotStatus.ProvisioningStatus.OrderURI, ts.URL+"/order/new")
+		}
+		if gotStatus.ProvisioningStatus.OrderStatus != acme.StatusPending {
+			t.Errorf("OrderStatus = %q, want %q", gotStatus.ProvisioningStatus.OrderStatus, acme.StatusPending)
+		}
+		if !gotStatus.ProvisioningStatus.StartedAt.After(oldStartedAt) {
+			t.Errorf("expected StartedAt to be updated after %v, got %v", oldStartedAt, gotStatus.ProvisioningStatus.StartedAt)
+		}
+		wantEarliest := gotStatus.ProvisioningStatus.StartedAt.UTC().Add(20 * time.Minute)
+		if !gotStatus.ProvisioningStatus.EarliestAttemptAt.Equal(wantEarliest) {
+			t.Errorf("EarliestAttemptAt = %v, want %v", gotStatus.ProvisioningStatus.EarliestAttemptAt, wantEarliest)
+		}
+	})
+
+	t.Run("negative Failures in annotation is clamped to 0 and not gated", func(t *testing.T) {
+		ctx := context.Background()
+		var authorizeCalls atomic.Int32
+		var ts *httptest.Server
+		ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Replay-Nonce", "test-nonce")
+			switch r.URL.Path {
+			case "/directory":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"newNonce":%q,"newAccount":%q,"newOrder":%q}`, ts.URL+"/new-nonce", ts.URL+"/new-account", ts.URL+"/new-order")
+			case "/new-nonce":
+				w.WriteHeader(http.StatusNoContent)
+			case "/new-account":
+				w.Header().Set("Location", ts.URL+"/account/1")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"status":"valid"}`))
+			case "/new-order":
+				authorizeCalls.Add(1)
+				w.Header().Set("Location", ts.URL+"/order/new")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"status":"pending","authorizations":[]}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+
+		rc, routeClient, routeInf, recorderQueue := setupController(t, ts.URL)
+		route := makeRoute("test-route", &api.Status{
+			ProvisioningStatus: api.CertProvisioningStatus{
+				StartedAt:   time.Now().UTC(),
+				Failures:    -3,
+				OrderURI:    ts.URL + "/order/bad",
+				OrderStatus: acme.StatusInvalid,
+			},
+		}, nil)
+		decoded, err := rc.getStatus(route)
+		if err != nil {
+			t.Fatalf("getStatus failed: %v", err)
+		}
+		if decoded.ProvisioningStatus.Failures != 0 {
+			t.Fatalf("expected getStatus to clamp negative Failures to 0, got %d", decoded.ProvisioningStatus.Failures)
+		}
+		seedRoute(ctx, routeClient, routeInf, route)
+
+		if err := rc.sync(ctx, "default/test-route"); err != nil {
+			t.Fatalf("sync failed: %v", err)
+		}
+		if gotCalls := authorizeCalls.Load(); gotCalls != 1 {
+			t.Errorf("expected clamped Failures=0 not to gate new order (1 AuthorizeOrder call), got %d", gotCalls)
+		}
+		if delay, ok := recorderQueue.addedAfter["default/test-route"]; ok {
+			t.Errorf("expected no backoff AddAfter when negative Failures is clamped to 0, got %v", delay)
+		}
+	})
+
+	t.Run("GetOrder 404 clears OrderURI/OrderStatus and records failure backoff", func(t *testing.T) {
+		ctx := context.Background()
+		var ts *httptest.Server
+		ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Replay-Nonce", "test-nonce")
+			switch r.URL.Path {
+			case "/directory":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"newNonce":%q,"newAccount":%q,"newOrder":%q}`, ts.URL+"/new-nonce", ts.URL+"/new-account", ts.URL+"/new-order")
+			case "/new-nonce":
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.Header().Set("Content-Type", "application/problem+json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"type":"urn:ietf:params:acme:error:malformed","detail":"order not found"}`))
+			}
+		}))
+		defer ts.Close()
+
+		rc, routeClient, routeInf, _ := setupController(t, ts.URL)
+		route := makeRoute("test-route", &api.Status{
+			ProvisioningStatus: api.CertProvisioningStatus{
+				StartedAt:   time.Now().UTC(),
+				OrderURI:    ts.URL + "/order/missing",
+				OrderStatus: acme.StatusPending,
+			},
+		}, nil)
+		seedRoute(ctx, routeClient, routeInf, route)
+
+		if err := rc.sync(ctx, "default/test-route"); err != nil {
+			t.Fatalf("sync failed: %v", err)
+		}
+
+		updatedRoute, err := routeClient.RouteV1().Routes("default").Get(ctx, "test-route", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("failed to get updated route: %v", err)
+		}
+		gotStatus, err := rc.getStatus(updatedRoute)
+		if err != nil {
+			t.Fatalf("getStatus failed: %v", err)
+		}
+		if gotStatus.ProvisioningStatus.OrderURI != "" || gotStatus.ProvisioningStatus.OrderStatus != "" {
+			t.Errorf("expected both OrderURI and OrderStatus to be cleared on 404, got OrderURI=%q OrderStatus=%q",
+				gotStatus.ProvisioningStatus.OrderURI, gotStatus.ProvisioningStatus.OrderStatus)
+		}
+		if gotStatus.ProvisioningStatus.Failures != 1 {
+			t.Errorf("Failures = %d, want 1", gotStatus.ProvisioningStatus.Failures)
+		}
+		wantBackoff := orderBackoff(1, rc.certOrderBackoffInitial, rc.certOrderBackoffMax)
+		wantEarliest := gotStatus.ProvisioningStatus.StartedAt.UTC().Add(wantBackoff)
+		if gotStatus.ProvisioningStatus.EarliestAttemptAt.IsZero() || !gotStatus.ProvisioningStatus.EarliestAttemptAt.Equal(wantEarliest) {
+			t.Errorf("EarliestAttemptAt = %v, want %v", gotStatus.ProvisioningStatus.EarliestAttemptAt, wantEarliest)
+		}
+	})
+
+	t.Run("settled healthy cert resets stale Failures and EarliestAttemptAt once", func(t *testing.T) {
+		ctx := context.Background()
+		rc, routeClient, routeInf, _ := setupController(t, "https://unused.example")
+
+		now := time.Now()
+		certData := generateTestCertificate(t, []string{"example.com"}, now.Add(-14*24*time.Hour), now.Add(50*24*time.Hour))
+		route := makeRoute("test-route", &api.Status{
+			ProvisioningStatus: api.CertProvisioningStatus{
+				StartedAt:         now.UTC().Add(-1 * time.Hour),
+				EarliestAttemptAt: now.UTC().Add(1 * time.Hour),
+				Failures:          4,
+				OrderError: &api.OrderError{
+					StatusCode: 400,
+					Detail:     "stale error",
+				},
+			},
+		}, &routev1.TLSConfig{
+			Certificate: string(certData.Crt),
+			Key:         string(certData.Key),
+		})
+		seedRoute(ctx, routeClient, routeInf, route)
+		routeClient.ClearActions()
+
+		if err := rc.sync(ctx, "default/test-route"); err != nil {
+			t.Fatalf("sync failed: %v", err)
+		}
+
+		var patchCount int
+		for _, action := range routeClient.Actions() {
+			if action.GetVerb() == "patch" {
+				patchCount++
+			}
+		}
+		if patchCount != 1 {
+			t.Errorf("expected 1 PATCH action resetting stale failures on settled healthy cert, got %d", patchCount)
+		}
+
+		updatedRoute, err := routeClient.RouteV1().Routes("default").Get(ctx, "test-route", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("failed to get updated route: %v", err)
+		}
+		gotStatus, err := rc.getStatus(updatedRoute)
+		if err != nil {
+			t.Fatalf("getStatus failed: %v", err)
+		}
+		if gotStatus.ProvisioningStatus.Failures != 0 {
+			t.Errorf("Failures = %d, want 0", gotStatus.ProvisioningStatus.Failures)
+		}
+		if !gotStatus.ProvisioningStatus.EarliestAttemptAt.IsZero() {
+			t.Errorf("EarliestAttemptAt = %v, want zero", gotStatus.ProvisioningStatus.EarliestAttemptAt)
+		}
+		if gotStatus.ProvisioningStatus.OrderError != nil {
+			t.Errorf("OrderError = %+v, want nil", gotStatus.ProvisioningStatus.OrderError)
+		}
+	})
+}
+
+func TestSyncRouteToSecret(t *testing.T) {
+	trueVal := true
+	falseVal := false
+
+	countSecretWrites := func(actions []coretesting.Action) (creates, updates int) {
+		for _, a := range actions {
+			if a.GetResource().Resource != "secrets" {
+				continue
+			}
+			switch a.GetVerb() {
+			case "create":
+				creates++
+			case "update":
+				updates++
+			}
+		}
+		return creates, updates
+	}
+
+	assertCollidingSecretEvent := func(t *testing.T, recorder *record.FakeRecorder) {
+		t.Helper()
+		select {
+		case event := <-recorder.Events:
+			if !strings.Contains(event, "Warning CollidingSecret") {
+				t.Errorf("expected Warning CollidingSecret event, got %q", event)
+			}
+		default:
+			t.Errorf("expected CollidingSecret warning event to be emitted, got none")
+		}
+	}
+
+	t.Run("custom acme.openshift.io/secret-name creates Secret by secretName", func(t *testing.T) {
+		ctx := context.Background()
+		rc, _, _, routeInf := newTestRouteController()
+		recorder := record.NewFakeRecorder(10)
+		rc.recorder = recorder
+		kubeClient := rc.kubeClient.(*fake.Clientset)
+
+		route := &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-route",
+				Namespace: "default",
+				UID:       "route-uid-1",
+				Annotations: map[string]string{
+					"kubernetes.io/tls-acme": "true",
+					api.AcmeSecretName:       "custom-tls-secret",
+				},
+			},
+			Spec: routev1.RouteSpec{
+				Host: "example.com",
+				TLS: &routev1.TLSConfig{
+					Certificate: "cert-pem",
+					Key:         "key-pem",
+				},
+			},
+		}
+		_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(route)
+		kubeClient.ClearActions()
+
+		if err := rc.syncRouteToSecret(ctx, "default/test-route"); err != nil {
+			t.Fatalf("syncRouteToSecret failed: %v", err)
+		}
+
+		creates, updates := countSecretWrites(kubeClient.Actions())
+		if creates != 1 || updates != 0 {
+			t.Fatalf("expected 1 create and 0 updates, got creates=%d updates=%d", creates, updates)
+		}
+
+		secret, err := kubeClient.CoreV1().Secrets("default").Get(ctx, "custom-tls-secret", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("expected Secret default/custom-tls-secret to be created, got error: %v", err)
+		}
+		if secret.Type != corev1.SecretTypeTLS {
+			t.Errorf("Secret.Type = %q, want %q", secret.Type, corev1.SecretTypeTLS)
+		}
+		if string(secret.Data[corev1.TLSCertKey]) != "cert-pem" || string(secret.Data[corev1.TLSPrivateKeyKey]) != "key-pem" {
+			t.Errorf("unexpected Secret TLS data: %+v", secret.Data)
+		}
+		if len(secret.OwnerReferences) != 1 || secret.OwnerReferences[0].UID != route.UID || secret.OwnerReferences[0].Controller == nil || !*secret.OwnerReferences[0].Controller {
+			t.Errorf("expected controller OwnerReference pointing to UID %q, got %+v", route.UID, secret.OwnerReferences)
+		}
+	})
+
+	t.Run("default empty acme.openshift.io/secret-name creates Secret with route name", func(t *testing.T) {
+		ctx := context.Background()
+		rc, _, _, routeInf := newTestRouteController()
+		rc.recorder = record.NewFakeRecorder(10)
+		kubeClient := rc.kubeClient.(*fake.Clientset)
+
+		route := &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-route",
+				Namespace: "default",
+				UID:       "route-uid-2",
+				Annotations: map[string]string{
+					"kubernetes.io/tls-acme": "true",
+					api.AcmeSecretName:       "",
+				},
+			},
+			Spec: routev1.RouteSpec{
+				Host: "example.com",
+				TLS: &routev1.TLSConfig{
+					Certificate: "cert-pem",
+					Key:         "key-pem",
+				},
+			},
+		}
+		_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(route)
+		kubeClient.ClearActions()
+
+		if err := rc.syncRouteToSecret(ctx, "default/test-route"); err != nil {
+			t.Fatalf("syncRouteToSecret failed: %v", err)
+		}
+
+		secret, err := kubeClient.CoreV1().Secrets("default").Get(ctx, "test-route", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("expected Secret default/test-route to be created, got error: %v", err)
+		}
+		if string(secret.Data[corev1.TLSCertKey]) != "cert-pem" || string(secret.Data[corev1.TLSPrivateKeyKey]) != "key-pem" {
+			t.Errorf("unexpected Secret TLS data: %+v", secret.Data)
+		}
+	})
+
+	t.Run("empty TLS returns nil with zero Secret writes", func(t *testing.T) {
+		cases := []struct {
+			name string
+			tls  *routev1.TLSConfig
+		}{
+			{name: "nil TLS", tls: nil},
+			{name: "empty Certificate", tls: &routev1.TLSConfig{Certificate: "", Key: "key-pem"}},
+			{name: "empty Key", tls: &routev1.TLSConfig{Certificate: "cert-pem", Key: ""}},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				rc, _, _, routeInf := newTestRouteController()
+				rc.recorder = record.NewFakeRecorder(10)
+				kubeClient := rc.kubeClient.(*fake.Clientset)
+
+				route := &routev1.Route{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "test-route",
+						Namespace: "default",
+						UID:       "route-uid-3",
+						Annotations: map[string]string{
+							"kubernetes.io/tls-acme": "true",
+							api.AcmeSecretName:       "custom-tls-secret",
+						},
+					},
+					Spec: routev1.RouteSpec{
+						Host: "example.com",
+						TLS:  tc.tls,
+					},
+				}
+				_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(route)
+				kubeClient.ClearActions()
+
+				if err := rc.syncRouteToSecret(ctx, "default/test-route"); err != nil {
+					t.Fatalf("expected nil error for %s, got: %v", tc.name, err)
+				}
+
+				creates, updates := countSecretWrites(kubeClient.Actions())
+				if creates != 0 || updates != 0 {
+					t.Errorf("expected 0 Secret create/update actions for %s, got creates=%d updates=%d", tc.name, creates, updates)
+				}
+			})
+		}
+	})
+
+	t.Run("unmanaged Route returns nil with zero Secret writes", func(t *testing.T) {
+		ctx := context.Background()
+		rc, _, _, routeInf := newTestRouteController()
+		rc.recorder = record.NewFakeRecorder(10)
+		kubeClient := rc.kubeClient.(*fake.Clientset)
+
+		route := &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-route",
+				Namespace: "default",
+				UID:       "route-uid-4",
+				Annotations: map[string]string{
+					api.AcmeSecretName: "custom-tls-secret",
+				},
+			},
+			Spec: routev1.RouteSpec{
+				Host: "example.com",
+				TLS: &routev1.TLSConfig{
+					Certificate: "cert-pem",
+					Key:         "key-pem",
+				},
+			},
+		}
+		_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(route)
+		kubeClient.ClearActions()
+
+		if err := rc.syncRouteToSecret(ctx, "default/test-route"); err != nil {
+			t.Fatalf("expected nil error for unmanaged Route, got: %v", err)
+		}
+
+		creates, updates := countSecretWrites(kubeClient.Actions())
+		if creates != 0 || updates != 0 {
+			t.Errorf("expected 0 Secret create/update actions for unmanaged Route, got creates=%d updates=%d", creates, updates)
+		}
+	})
+
+	t.Run("managed Route without acme.openshift.io/secret-name returns nil with zero Secret writes", func(t *testing.T) {
+		ctx := context.Background()
+		rc, _, _, routeInf := newTestRouteController()
+		rc.recorder = record.NewFakeRecorder(10)
+		kubeClient := rc.kubeClient.(*fake.Clientset)
+
+		route := &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-route",
+				Namespace: "default",
+				UID:       "route-uid-no-secret-ann",
+				Annotations: map[string]string{
+					"kubernetes.io/tls-acme": "true",
+				},
+			},
+			Spec: routev1.RouteSpec{
+				Host: "example.com",
+				TLS: &routev1.TLSConfig{
+					Certificate: "cert-pem",
+					Key:         "key-pem",
+				},
+			},
+		}
+		_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(route)
+		kubeClient.ClearActions()
+
+		if err := rc.syncRouteToSecret(ctx, "default/test-route"); err != nil {
+			t.Fatalf("expected nil error for Route without secret-name annotation, got: %v", err)
+		}
+
+		creates, updates := countSecretWrites(kubeClient.Actions())
+		if creates != 0 || updates != 0 {
+			t.Errorf("expected 0 Secret create/update actions without secret-name annotation, got creates=%d updates=%d", creates, updates)
+		}
+	})
+
+	t.Run("Secret collision cases reject writes and emit CollidingSecret", func(t *testing.T) {
+		owningRoute := &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "owning-route",
+				Namespace: "default",
+				UID:       "owning-route-uid",
+			},
+		}
+
+		cases := []struct {
+			name        string
+			routeName   string
+			routeUID    types.UID
+			secretName  string
+			extraRoutes []*routev1.Route
+			ownerRefs   []metav1.OwnerReference
+			secretData  map[string][]byte
+		}{
+			{
+				name:        "cross-Route collision rejects takeover",
+				routeName:   "requesting-route",
+				routeUID:    "requesting-route-uid",
+				secretName:  "shared-secret",
+				extraRoutes: []*routev1.Route{owningRoute},
+				ownerRefs: []metav1.OwnerReference{
+					{
+						APIVersion: controllerKind.GroupVersion().String(),
+						Kind:       controllerKind.Kind,
+						Name:       owningRoute.Name,
+						UID:        owningRoute.UID,
+						Controller: &trueVal,
+					},
+				},
+				secretData: map[string][]byte{
+					corev1.TLSCertKey:       []byte("owner-cert"),
+					corev1.TLSPrivateKeyKey: []byte("owner-key"),
+				},
+			},
+			{
+				name:       "unowned Secret collision",
+				routeName:  "test-route",
+				routeUID:   "route-uid-6",
+				secretName: "unowned-secret",
+			},
+			{
+				name:       "wrong APIVersion controllerRef collision",
+				routeName:  "test-route",
+				routeUID:   "route-uid-7",
+				secretName: "wrong-apiversion-secret",
+				ownerRefs: []metav1.OwnerReference{
+					{
+						APIVersion: "example.io/v1",
+						Kind:       "Route",
+						Name:       "test-route",
+						UID:        "route-uid-7",
+						Controller: &trueVal,
+					},
+				},
+			},
+			{
+				name:       "non-Route Kind controllerRef collision",
+				routeName:  "test-route",
+				routeUID:   "route-uid-9",
+				secretName: "wrong-kind-secret",
+				ownerRefs: []metav1.OwnerReference{
+					{
+						APIVersion: controllerKind.GroupVersion().String(),
+						Kind:       "Ingress",
+						Name:       "test-route",
+						UID:        "route-uid-9",
+						Controller: &trueVal,
+					},
+				},
+			},
+			{
+				name:       "empty controllerRef UID with empty route UID",
+				routeName:  "test-route",
+				routeUID:   "",
+				secretName: "empty-uid-secret",
+				ownerRefs: []metav1.OwnerReference{
+					{
+						APIVersion: controllerKind.GroupVersion().String(),
+						Kind:       controllerKind.Kind,
+						Name:       "test-route",
+						UID:        "",
+						Controller: &trueVal,
+					},
+				},
+			},
+			{
+				name:        "empty route UID against owned Secret",
+				routeName:   "test-route",
+				routeUID:    "",
+				secretName:  "owned-secret-empty-route-uid",
+				extraRoutes: []*routev1.Route{owningRoute},
+				ownerRefs: []metav1.OwnerReference{
+					{
+						APIVersion: controllerKind.GroupVersion().String(),
+						Kind:       controllerKind.Kind,
+						Name:       owningRoute.Name,
+						UID:        owningRoute.UID,
+						Controller: &trueVal,
+					},
+				},
+			},
+			{
+				name:       "recreated Route with same name but different UID",
+				routeName:  "test-route",
+				routeUID:   "recreated-route-uid",
+				secretName: "recreated-route-secret",
+				ownerRefs: []metav1.OwnerReference{
+					{
+						APIVersion: controllerKind.GroupVersion().String(),
+						Kind:       controllerKind.Kind,
+						Name:       "test-route",
+						UID:        "previous-route-uid",
+						Controller: &trueVal,
+					},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				rc, _, kubeInf, routeInf := newTestRouteController()
+				recorder := record.NewFakeRecorder(10)
+				rc.recorder = recorder
+				kubeClient := rc.kubeClient.(*fake.Clientset)
+
+				for _, extra := range tc.extraRoutes {
+					_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(extra.DeepCopy())
+				}
+
+				route := &routev1.Route{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      tc.routeName,
+						Namespace: "default",
+						UID:       tc.routeUID,
+						Annotations: map[string]string{
+							"kubernetes.io/tls-acme": "true",
+							api.AcmeSecretName:       tc.secretName,
+						},
+					},
+					Spec: routev1.RouteSpec{
+						Host: "example.com",
+						TLS: &routev1.TLSConfig{
+							Certificate: "cert-pem",
+							Key:         "key-pem",
+						},
+					},
+				}
+				_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(route)
+
+				existingSecret := &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            tc.secretName,
+						Namespace:       "default",
+						OwnerReferences: tc.ownerRefs,
+					},
+					Type: corev1.SecretTypeTLS,
+					Data: tc.secretData,
+				}
+				_, _ = kubeClient.CoreV1().Secrets("default").Create(ctx, existingSecret, metav1.CreateOptions{})
+				_ = kubeInf.InformersForOrGlobal("default").Core().V1().Secrets().Informer().GetIndexer().Add(existingSecret)
+				kubeClient.ClearActions()
+
+				err := rc.syncRouteToSecret(ctx, "default/"+tc.routeName)
+				if err == nil {
+					t.Fatalf("expected error on %s, got nil", tc.name)
+				}
+
+				creates, updates := countSecretWrites(kubeClient.Actions())
+				if creates != 0 || updates != 0 {
+					t.Errorf("expected 0 Secret create/update actions on %s, got creates=%d updates=%d", tc.name, creates, updates)
+				}
+				assertCollidingSecretEvent(t, recorder)
+			})
+		}
+	})
+
+	t.Run("no-op update suppression and cert update preserving extra non-controller OwnerReference", func(t *testing.T) {
+		ctx := context.Background()
+		rc, _, kubeInf, routeInf := newTestRouteController()
+		rc.recorder = record.NewFakeRecorder(10)
+		kubeClient := rc.kubeClient.(*fake.Clientset)
+
+		route := &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-route",
+				Namespace: "default",
+				UID:       "route-uid-8",
+				Annotations: map[string]string{
+					"kubernetes.io/tls-acme": "true",
+					api.AcmeSecretName:       "synced-secret",
+				},
+			},
+			Spec: routev1.RouteSpec{
+				Host: "example.com",
+				TLS: &routev1.TLSConfig{
+					Certificate: "cert-v1",
+					Key:         "key-v1",
+				},
+			},
+		}
+		_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(route)
+
+		extraOwnerRef := metav1.OwnerReference{
+			APIVersion: "v1",
+			Kind:       "ConfigMap",
+			Name:       "extra-owner",
+			UID:        "extra-owner-uid",
+			Controller: &falseVal,
+		}
+		existingSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "synced-secret",
+				Namespace: "default",
+				OwnerReferences: []metav1.OwnerReference{
+					{
+						APIVersion: controllerKind.GroupVersion().String(),
+						Kind:       controllerKind.Kind,
+						Name:       route.Name,
+						UID:        route.UID,
+						Controller: &trueVal,
+					},
+					extraOwnerRef,
+				},
+			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{
+				corev1.TLSCertKey:       []byte("cert-v1"),
+				corev1.TLSPrivateKeyKey: []byte("key-v1"),
+			},
+		}
+		_, _ = kubeClient.CoreV1().Secrets("default").Create(ctx, existingSecret, metav1.CreateOptions{})
+		_ = kubeInf.InformersForOrGlobal("default").Core().V1().Secrets().Informer().GetIndexer().Add(existingSecret)
+		kubeClient.ClearActions()
+
+		// 1. Unchanged cert/key must suppress update
+		if err := rc.syncRouteToSecret(ctx, "default/test-route"); err != nil {
+			t.Fatalf("no-op syncRouteToSecret failed: %v", err)
+		}
+		creates, updates := countSecretWrites(kubeClient.Actions())
+		if creates != 0 || updates != 0 {
+			t.Fatalf("expected 0 Secret create/update actions on no-op sync, got creates=%d updates=%d", creates, updates)
+		}
+
+		// 2. Updating Route cert must update Secret while preserving extra OwnerReference
+		updatedRoute := route.DeepCopy()
+		updatedRoute.Spec.TLS.Certificate = "cert-v2"
+		updatedRoute.Spec.TLS.Key = "key-v2"
+		_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Update(updatedRoute)
+		kubeClient.ClearActions()
+
+		if err := rc.syncRouteToSecret(ctx, "default/test-route"); err != nil {
+			t.Fatalf("cert-update syncRouteToSecret failed: %v", err)
+		}
+		creates, updates = countSecretWrites(kubeClient.Actions())
+		if creates != 0 || updates != 1 {
+			t.Fatalf("expected 0 creates and 1 update on cert update, got creates=%d updates=%d", creates, updates)
+		}
+
+		updatedSecret, err := kubeClient.CoreV1().Secrets("default").Get(ctx, "synced-secret", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("failed to get updated Secret: %v", err)
+		}
+		if string(updatedSecret.Data[corev1.TLSCertKey]) != "cert-v2" || string(updatedSecret.Data[corev1.TLSPrivateKeyKey]) != "key-v2" {
+			t.Errorf("expected updated TLS data cert-v2/key-v2, got %+v", updatedSecret.Data)
+		}
+		if len(updatedSecret.OwnerReferences) != 2 || !apiequality.Semantic.DeepEqual(updatedSecret.OwnerReferences[1], extraOwnerRef) {
+			t.Errorf("expected extra non-controller OwnerReference %+v to be preserved, got %+v", extraOwnerRef, updatedSecret.OwnerReferences)
+		}
+	})
+}
+
+func TestResolveControllerRef(t *testing.T) {
+	rc, _, _, routeInf := newTestRouteController()
+	trueVal := true
+
+	validRoute := &routev1.Route{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "valid-route",
+			Namespace: "default",
+			UID:       "valid-route-uid",
+		},
+	}
+	emptyUIDRoute := &routev1.Route{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "empty-uid-route",
+			Namespace: "default",
+			UID:       "",
+		},
+	}
+	_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(validRoute)
+	_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(emptyUIDRoute)
+
+	if got := rc.resolveControllerRef("default", nil); got != nil {
+		t.Errorf("expected nil for nil controllerRef, got %+v", got)
+	}
+
+	emptyUIDRef := &metav1.OwnerReference{
+		APIVersion: controllerKind.GroupVersion().String(),
+		Kind:       controllerKind.Kind,
+		Name:       emptyUIDRoute.Name,
+		UID:        "",
+		Controller: &trueVal,
+	}
+	if got := rc.resolveControllerRef("default", emptyUIDRef); got != nil {
+		t.Errorf("expected nil for empty controllerRef UID, got %+v", got)
+	}
+
+	wrongKindRef := &metav1.OwnerReference{
+		APIVersion: controllerKind.GroupVersion().String(),
+		Kind:       "Ingress",
+		Name:       validRoute.Name,
+		UID:        validRoute.UID,
+		Controller: &trueVal,
+	}
+	if got := rc.resolveControllerRef("default", wrongKindRef); got != nil {
+		t.Errorf("expected nil for non-Route Kind controllerRef, got %+v", got)
+	}
+
+	wrongAPIVersionRef := &metav1.OwnerReference{
+		APIVersion: "example.io/v1",
+		Kind:       controllerKind.Kind,
+		Name:       validRoute.Name,
+		UID:        validRoute.UID,
+		Controller: &trueVal,
+	}
+	if got := rc.resolveControllerRef("default", wrongAPIVersionRef); got != nil {
+		t.Errorf("expected nil for wrong APIVersion controllerRef, got %+v", got)
+	}
+
+	missingRouteRef := &metav1.OwnerReference{
+		APIVersion: controllerKind.GroupVersion().String(),
+		Kind:       controllerKind.Kind,
+		Name:       "missing-route",
+		UID:        "missing-route-uid",
+		Controller: &trueVal,
+	}
+	if got := rc.resolveControllerRef("default", missingRouteRef); got != nil {
+		t.Errorf("expected nil for missing Route controllerRef, got %+v", got)
+	}
+
+	mismatchedUIDRef := &metav1.OwnerReference{
+		APIVersion: controllerKind.GroupVersion().String(),
+		Kind:       controllerKind.Kind,
+		Name:       validRoute.Name,
+		UID:        "different-route-uid",
+		Controller: &trueVal,
+	}
+	if got := rc.resolveControllerRef("default", mismatchedUIDRef); got != nil {
+		t.Errorf("expected nil for mismatched Route UID controllerRef, got %+v", got)
+	}
+
+	validRef := &metav1.OwnerReference{
+		APIVersion: controllerKind.GroupVersion().String(),
+		Kind:       controllerKind.Kind,
+		Name:       validRoute.Name,
+		UID:        validRoute.UID,
+		Controller: &trueVal,
+	}
+	got := rc.resolveControllerRef("default", validRef)
+	if got == nil || got.UID != validRoute.UID {
+		t.Errorf("expected validRoute (UID=%q), got %+v", validRoute.UID, got)
+	}
+}
+
+func TestSync_ExposerErrorMessages(t *testing.T) {
+	key, err := rsa.GenerateKey(cryptorand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("failed to generate RSA key: %v", err)
+	}
+	keyPem := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+
+	trueVal := true
+	const (
+		namespace = "default"
+		routeName = "test-route"
+		routeUID  = types.UID("route-uid")
+		exposerID = "example.com:/.well-known/acme-challenge/test-token"
+	)
+	tmpName := getTemporaryName(exposerID)
+	expectedKey := namespace + "/" + tmpName
+
+	newTestServer := func() *httptest.Server {
+		var ts *httptest.Server
+		ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Replay-Nonce", "test-nonce")
+			switch r.URL.Path {
+			case "/directory":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"newNonce":%q,"newAccount":%q,"newOrder":%q}`, ts.URL+"/new-nonce", ts.URL+"/new-account", ts.URL+"/new-order")
+			case "/new-nonce":
+				w.WriteHeader(http.StatusNoContent)
+			case "/order/1":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"status":"pending","authorizations":[%q]}`, ts.URL+"/authz/1")
+			case "/authz/1":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"status":"pending","challenges":[{"type":"http-01","url":%q,"token":"test-token","status":"pending"}]}`, ts.URL+"/challenge/1")
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		return ts
+	}
+
+	setupFixture := func(t *testing.T, serverURL string) (*RouteController, kubeinformers.Interface, routeinformers.Interface, *routev1.Route) {
+		t.Helper()
+		rc, _, kubeInf, routeInf := newTestRouteController()
+
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-issuer",
+				Namespace: namespace,
+			},
+			Data: map[string]string{
+				"cert-issuer.types.acme.openshift.io": `type: ACME
+secretName: letsencrypt-live
+acmeCertIssuer:
+  directoryURL: ` + serverURL + `/directory`,
+			},
+		}
+		_ = kubeInf.InformersForOrGlobal(namespace).Core().V1().ConfigMaps().Informer().GetIndexer().Add(cm)
+
+		accountSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "letsencrypt-live",
+				Namespace: namespace,
+			},
+			Data: map[string][]byte{
+				corev1.TLSPrivateKeyKey: keyPem,
+			},
+		}
+		_ = kubeInf.InformersForOrGlobal(namespace).Core().V1().Secrets().Informer().GetIndexer().Add(accountSecret)
+
+		route := &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      routeName,
+				Namespace: namespace,
+				UID:       routeUID,
+				Annotations: map[string]string{
+					"kubernetes.io/tls-acme":             "true",
+					"acme.openshift.io/cert-issuer-name": "test-issuer",
+				},
+			},
+			Spec: routev1.RouteSpec{
+				Host: "example.com",
+			},
+			Status: routev1.RouteStatus{
+				Ingress: []routev1.RouteIngress{
+					{
+						Conditions: []routev1.RouteIngressCondition{
+							{
+								Type:   routev1.RouteAdmitted,
+								Status: corev1.ConditionTrue,
+							},
+						},
+					},
+				},
+			},
+		}
+		if err := setStatus(&route.ObjectMeta, &api.Status{
+			ProvisioningStatus: api.CertProvisioningStatus{
+				OrderURI:    serverURL + "/order/1",
+				OrderStatus: acme.StatusPending,
+			},
+		}); err != nil {
+			t.Fatalf("setStatus failed: %v", err)
+		}
+		_ = routeInf.InformersForOrGlobal(namespace).Route().V1().Routes().Informer().GetIndexer().Add(route)
+
+		return rc, kubeInf, routeInf, route
+	}
+
+	validExposerRoute := func() *routev1.Route {
+		return &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      tmpName,
+				Namespace: namespace,
+				UID:       "exposer-route-uid",
+				OwnerReferences: []metav1.OwnerReference{
+					{
+						APIVersion: controllerKind.GroupVersion().String(),
+						Kind:       controllerKind.Kind,
+						Name:       routeName,
+						UID:        routeUID,
+						Controller: &trueVal,
+					},
+				},
+				Annotations: map[string]string{
+					api.AcmeExposerID: exposerID,
+				},
+			},
+		}
+	}
+
+	validExposerOwnerRef := func(er *routev1.Route) []metav1.OwnerReference {
+		return []metav1.OwnerReference{
+			{
+				APIVersion: controllerKind.GroupVersion().String(),
+				Kind:       controllerKind.Kind,
+				Name:       er.Name,
+				UID:        er.UID,
+				Controller: &trueVal,
+			},
+		}
+	}
+
+	validExposerSecret := func(er *routev1.Route) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            tmpName,
+				Namespace:       namespace,
+				OwnerReferences: validExposerOwnerRef(er),
+				Annotations: map[string]string{
+					api.AcmeExposerID: exposerID,
+				},
+			},
+		}
+	}
+
+	validExposerRS := func(er *routev1.Route) *appsv1.ReplicaSet {
+		return &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            tmpName,
+				Namespace:       namespace,
+				OwnerReferences: validExposerOwnerRef(er),
+				Annotations: map[string]string{
+					api.AcmeExposerID: exposerID,
+				},
+			},
+		}
+	}
+
+	validExposerService := func(er *routev1.Route) *corev1.Service {
+		return &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            tmpName,
+				Namespace:       namespace,
+				OwnerReferences: validExposerOwnerRef(er),
+				Annotations: map[string]string{
+					api.AcmeExposerID: exposerID,
+				},
+			},
+		}
+	}
+
+	assertErr := func(t *testing.T, err error, wantSubstrings []string, forbidSubstrings []string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected non-nil error, got nil")
+		}
+		msg := err.Error()
+		for _, want := range wantSubstrings {
+			if !strings.Contains(msg, want) {
+				t.Errorf("expected error %q to contain %q", msg, want)
+			}
+		}
+		for _, forbid := range forbidSubstrings {
+			if strings.Contains(msg, forbid) {
+				t.Errorf("expected error %q not to contain %q", msg, forbid)
+			}
+		}
+	}
+
+	t.Run("exposerRoute ID mismatch", func(t *testing.T) {
+		ts := newTestServer()
+		defer ts.Close()
+
+		rc, _, routeInf, _ := setupFixture(t, ts.URL)
+		er := validExposerRoute()
+		er.Annotations[api.AcmeExposerID] = "wrong-id"
+		_ = routeInf.InformersForOrGlobal(namespace).Route().V1().Routes().Informer().GetIndexer().Add(er)
+
+		err := rc.sync(context.Background(), namespace+"/"+routeName)
+		assertErr(t, err, []string{"exposer route " + expectedKey, "id mismatch"}, []string{"id missmatch"})
+	})
+
+	t.Run("exposerSecret error messages", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(s *corev1.Secret)
+			wants  []string
+			forbid []string
+		}{
+			{
+				name: "missing OwnerReferences",
+				mutate: func(s *corev1.Secret) {
+					s.OwnerReferences = nil
+				},
+				wants:  []string{"secret " + expectedKey, "exposer route " + expectedKey},
+				forbid: []string{"expúoser"},
+			},
+			{
+				name: "mismatched OwnerReferences",
+				mutate: func(s *corev1.Secret) {
+					s.OwnerReferences[0].UID = "other-uid"
+				},
+				wants:  []string{"secret " + expectedKey, "exposer route " + expectedKey},
+				forbid: []string{"expúoser"},
+			},
+			{
+				name: "missing AcmeExposerID",
+				mutate: func(s *corev1.Secret) {
+					delete(s.Annotations, api.AcmeExposerID)
+				},
+				wants: []string{"exposer secret " + expectedKey, "misses exposer id"},
+			},
+			{
+				name: "mismatched AcmeExposerID",
+				mutate: func(s *corev1.Secret) {
+					s.Annotations[api.AcmeExposerID] = "wrong-id"
+				},
+				wants:  []string{"exposer secret " + expectedKey, "id mismatch"},
+				forbid: []string{"id missmatch"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ts := newTestServer()
+				defer ts.Close()
+
+				rc, kubeInf, routeInf, _ := setupFixture(t, ts.URL)
+				er := validExposerRoute()
+				_ = routeInf.InformersForOrGlobal(namespace).Route().V1().Routes().Informer().GetIndexer().Add(er)
+
+				es := validExposerSecret(er)
+				tc.mutate(es)
+				_ = kubeInf.InformersForOrGlobal(namespace).Core().V1().Secrets().Informer().GetIndexer().Add(es)
+
+				err := rc.sync(context.Background(), namespace+"/"+routeName)
+				assertErr(t, err, tc.wants, tc.forbid)
+			})
+		}
+	})
+
+	t.Run("exposerRS error messages", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(rs *appsv1.ReplicaSet)
+			wants  []string
+			forbid []string
+		}{
+			{
+				name: "missing OwnerReferences",
+				mutate: func(rs *appsv1.ReplicaSet) {
+					rs.OwnerReferences = nil
+				},
+				wants: []string{"RS " + expectedKey, "exposer route " + expectedKey},
+			},
+			{
+				name: "mismatched OwnerReferences",
+				mutate: func(rs *appsv1.ReplicaSet) {
+					rs.OwnerReferences[0].UID = "other-uid"
+				},
+				wants: []string{"RS " + expectedKey, "exposer route " + expectedKey},
+			},
+			{
+				name: "missing AcmeExposerID",
+				mutate: func(rs *appsv1.ReplicaSet) {
+					delete(rs.Annotations, api.AcmeExposerID)
+				},
+				wants: []string{"exposer RS " + expectedKey, "misses exposer id"},
+			},
+			{
+				name: "mismatched AcmeExposerID",
+				mutate: func(rs *appsv1.ReplicaSet) {
+					rs.Annotations[api.AcmeExposerID] = "wrong-id"
+				},
+				wants:  []string{"exposer RS " + expectedKey, "id mismatch"},
+				forbid: []string{"id missmatch"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ts := newTestServer()
+				defer ts.Close()
+
+				rc, kubeInf, routeInf, _ := setupFixture(t, ts.URL)
+				er := validExposerRoute()
+				_ = routeInf.InformersForOrGlobal(namespace).Route().V1().Routes().Informer().GetIndexer().Add(er)
+				_ = kubeInf.InformersForOrGlobal(namespace).Core().V1().Secrets().Informer().GetIndexer().Add(validExposerSecret(er))
+
+				ers := validExposerRS(er)
+				tc.mutate(ers)
+				_ = kubeInf.InformersForOrGlobal(namespace).Apps().V1().ReplicaSets().Informer().GetIndexer().Add(ers)
+
+				err := rc.sync(context.Background(), namespace+"/"+routeName)
+				assertErr(t, err, tc.wants, tc.forbid)
+			})
+		}
+	})
+
+	t.Run("exposerService error messages", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(svc *corev1.Service)
+			wants  []string
+			forbid []string
+		}{
+			{
+				name: "missing OwnerReferences",
+				mutate: func(svc *corev1.Service) {
+					svc.OwnerReferences = nil
+				},
+				wants: []string{"service " + expectedKey, "exposer route " + expectedKey},
+			},
+			{
+				name: "mismatched OwnerReferences",
+				mutate: func(svc *corev1.Service) {
+					svc.OwnerReferences[0].UID = "other-uid"
+				},
+				wants: []string{"service " + expectedKey, "exposer route " + expectedKey},
+			},
+			{
+				name: "missing AcmeExposerID",
+				mutate: func(svc *corev1.Service) {
+					delete(svc.Annotations, api.AcmeExposerID)
+				},
+				wants: []string{"exposer service " + expectedKey, "misses exposer id"},
+			},
+			{
+				name: "mismatched AcmeExposerID",
+				mutate: func(svc *corev1.Service) {
+					svc.Annotations[api.AcmeExposerID] = "wrong-id"
+				},
+				wants:  []string{"exposer service " + expectedKey, "id mismatch"},
+				forbid: []string{"id missmatch"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ts := newTestServer()
+				defer ts.Close()
+
+				rc, kubeInf, routeInf, _ := setupFixture(t, ts.URL)
+				er := validExposerRoute()
+				_ = routeInf.InformersForOrGlobal(namespace).Route().V1().Routes().Informer().GetIndexer().Add(er)
+				_ = kubeInf.InformersForOrGlobal(namespace).Core().V1().Secrets().Informer().GetIndexer().Add(validExposerSecret(er))
+				_ = kubeInf.InformersForOrGlobal(namespace).Apps().V1().ReplicaSets().Informer().GetIndexer().Add(validExposerRS(er))
+
+				esvc := validExposerService(er)
+				tc.mutate(esvc)
+				_ = kubeInf.InformersForOrGlobal(namespace).Core().V1().Services().Informer().GetIndexer().Add(esvc)
+
+				err := rc.sync(context.Background(), namespace+"/"+routeName)
+				assertErr(t, err, tc.wants, tc.forbid)
+			})
+		}
+	})
 }
