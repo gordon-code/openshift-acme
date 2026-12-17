@@ -27,13 +27,20 @@ spec:
         imagePullPolicy: Always
         args:
         - --exposer-image=ghcr.io/gordon-code/openshift-acme-exposer:latest
-        - --loglevel=4
+        - --loglevel=3
         - --namespace=$(CURRENT_NAMESPACE)
         env:
         - name: CURRENT_NAMESPACE
           valueFrom:
             fieldRef:
               fieldPath: metadata.namespace
+        resources:
+          requests:
+            cpu: 100m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -45,4 +52,5 @@ spec:
           mountPath: /tmp
       volumes:
       - name: tmp
-        emptyDir: {}
+        emptyDir:
+          sizeLimit: 64Mi
