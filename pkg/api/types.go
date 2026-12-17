@@ -39,7 +39,7 @@ type AcmeAccountStatus struct {
 type AcmeAccount struct {
 	Contacts []string `json:"contacts"`
 
-	Status AcmeAccountStatus ` json:"status"`
+	Status AcmeAccountStatus `json:"status"`
 }
 
 type AcmeCertIssuer struct {
@@ -79,10 +79,10 @@ type OrderError struct {
 
 type CertProvisioningStatus struct {
 	// startedAt marks the time when the provisioning process begun.
-	StartedAt time.Time `json:"startedAt,omitempty"`
+	StartedAt time.Time `json:"startedAt,omitzero"`
 
 	// EarliestAttemptAt marks the earliest time the provisioning process can be retried.
-	EarliestAttemptAt time.Time `json:"earliestAttemptAt,omitempty"`
+	EarliestAttemptAt time.Time `json:"earliestAttemptAt,omitzero"`
 
 	// startedAt marks the time when the provisioning process begun.
 	Failures int `json:"failures,omitempty"`
