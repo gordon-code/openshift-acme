@@ -101,13 +101,13 @@ func IssuerForObject(obj metav1.ObjectMeta, globalIssuerNamespace string, kubeIn
 
 	certIssuerData, ok := certIssuerCM.Data[api.CertIssuerDataKey]
 	if !ok {
-		return nil, nil, fmt.Errorf("configmap %s/%s is matching CertIssuer selectors %q but missing key %q", obj.Namespace, obj.Name, api.AccountLabelSet, api.CertIssuerDataKey)
+		return nil, nil, fmt.Errorf("configmap %s/%s is matching CertIssuer selectors %q but missing key %q", certIssuerCM.Namespace, certIssuerCM.Name, api.AccountLabelSet.String(), api.CertIssuerDataKey)
 	}
 
 	certIssuer := &api.CertIssuer{}
 	err = yaml.Unmarshal([]byte(certIssuerData), certIssuer)
 	if err != nil {
-		return nil, nil, fmt.Errorf("configmap %s/%s is matching CertIssuer selectors %q but contains invalid object: %w", obj.Namespace, obj.Name, api.AccountLabelSet, err)
+		return nil, nil, fmt.Errorf("configmap %s/%s is matching CertIssuer selectors %q but contains invalid object: %w", certIssuerCM.Namespace, certIssuerCM.Name, api.AccountLabelSet.String(), err)
 	}
 
 	if len(certIssuer.SecretName) == 0 {

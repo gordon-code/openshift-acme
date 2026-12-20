@@ -4,7 +4,6 @@ metadata:
   name: openshift-acme
   labels:
     app: openshift-acme
-  annotations:
 spec:
   selector:
     matchLabels:
@@ -28,7 +27,14 @@ spec:
         imagePullPolicy: Always
         args:
         - --exposer-image=ghcr.io/gordon-code/openshift-acme-exposer:latest
-        - --loglevel=4
+        - --loglevel=3
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -40,4 +46,5 @@ spec:
           mountPath: /tmp
       volumes:
       - name: tmp
-        emptyDir: {}
+        emptyDir:
+          sizeLimit: 64Mi

@@ -255,14 +255,14 @@ func (ac *AccountController) deleteSecret(obj interface{}) {
 	for _, cm := range allConfigMaps {
 		certIssuerData, ok := cm.Data[api.CertIssuerDataKey]
 		if !ok {
-			klog.Warningf("ConfigMap %s/%s is matching CertIssuer selectors %q but missing key %q", cm.Namespace, cm.Name, api.AccountLabelSet, api.CertIssuerDataKey)
+			klog.Warningf("ConfigMap %s/%s is matching CertIssuer selectors %q but missing key %q", cm.Namespace, cm.Name, api.AccountLabelSet.String(), api.CertIssuerDataKey)
 			continue
 		}
 
 		certIssuer := &api.CertIssuer{}
 		err := yaml.Unmarshal([]byte(certIssuerData), certIssuer)
 		if err != nil {
-			klog.Warningf("ConfigMap %s/%s is matching CertIssuer selectors %q but contains invalid object: %v", cm.Namespace, cm.Name, api.AccountLabelSet, err)
+			klog.Warningf("ConfigMap %s/%s is matching CertIssuer selectors %q but contains invalid object: %v", cm.Namespace, cm.Name, api.AccountLabelSet.String(), err)
 			continue
 		}
 
@@ -307,13 +307,13 @@ func (ac *AccountController) sync(ctx context.Context, key string) error {
 
 	certIssuerData, ok := cmReadOnly.Data[api.CertIssuerDataKey]
 	if !ok {
-		return fmt.Errorf("configmap %q is matching CertIssuer selectors %q but missing key %q", key, api.AccountLabelSet, api.CertIssuerDataKey)
+		return fmt.Errorf("configmap %q is matching CertIssuer selectors %q but missing key %q", key, api.AccountLabelSet.String(), api.CertIssuerDataKey)
 	}
 
 	certIssuer := &api.CertIssuer{}
 	err = yaml.Unmarshal([]byte(certIssuerData), certIssuer)
 	if err != nil {
-		return fmt.Errorf("configmap %q is matching CertIssuer selectors %q but contains invalid object: %w", key, api.AccountLabelSet, err)
+		return fmt.Errorf("configmap %q is matching CertIssuer selectors %q but contains invalid object: %w", key, api.AccountLabelSet.String(), err)
 	}
 
 	switch certIssuer.Type {
@@ -431,7 +431,7 @@ func (ac *AccountController) sync(ctx context.Context, key string) error {
 	cm := cmReadOnly.DeepCopy()
 	certIssuerBytes, err := yaml.Marshal(certIssuer)
 	if err != nil {
-		return fmt.Errorf("configmap %s is matching CertIssuer selectors %q but contains invalid object: %w", key, api.AccountLabelSet, err)
+		return fmt.Errorf("configmap %s is matching CertIssuer selectors %q but contains invalid object: %w", key, api.AccountLabelSet.String(), err)
 	}
 
 	cm.Data[api.CertIssuerDataKey] = string(certIssuerBytes)
