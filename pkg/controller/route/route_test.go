@@ -3212,7 +3212,7 @@ func TestSync_ExposerErrorMessages(t *testing.T) {
 		return ts
 	}
 
-	setupFixture := func(t *testing.T, serverURL string) (*RouteController, kubeinformers.Interface, routeinformers.Interface, *routev1.Route) {
+	setupFixture := func(t *testing.T, serverURL string) (*RouteController, kubeinformers.Interface, routeinformers.Interface) {
 		t.Helper()
 		rc, _, kubeInf, routeInf := newTestRouteController()
 
@@ -3277,7 +3277,7 @@ acmeCertIssuer:
 		}
 		_ = routeInf.InformersForOrGlobal(namespace).Route().V1().Routes().Informer().GetIndexer().Add(route)
 
-		return rc, kubeInf, routeInf, route
+		return rc, kubeInf, routeInf
 	}
 
 	validExposerRoute := func() *routev1.Route {
@@ -3375,7 +3375,7 @@ acmeCertIssuer:
 		ts := newTestServer()
 		defer ts.Close()
 
-		rc, _, routeInf, _ := setupFixture(t, ts.URL)
+		rc, _, routeInf := setupFixture(t, ts.URL)
 		er := validExposerRoute()
 		er.Annotations[api.AcmeExposerID] = "wrong-id"
 		_ = routeInf.InformersForOrGlobal(namespace).Route().V1().Routes().Informer().GetIndexer().Add(er)
@@ -3429,7 +3429,7 @@ acmeCertIssuer:
 				ts := newTestServer()
 				defer ts.Close()
 
-				rc, kubeInf, routeInf, _ := setupFixture(t, ts.URL)
+				rc, kubeInf, routeInf := setupFixture(t, ts.URL)
 				er := validExposerRoute()
 				_ = routeInf.InformersForOrGlobal(namespace).Route().V1().Routes().Informer().GetIndexer().Add(er)
 
@@ -3486,7 +3486,7 @@ acmeCertIssuer:
 				ts := newTestServer()
 				defer ts.Close()
 
-				rc, kubeInf, routeInf, _ := setupFixture(t, ts.URL)
+				rc, kubeInf, routeInf := setupFixture(t, ts.URL)
 				er := validExposerRoute()
 				_ = routeInf.InformersForOrGlobal(namespace).Route().V1().Routes().Informer().GetIndexer().Add(er)
 				_ = kubeInf.InformersForOrGlobal(namespace).Core().V1().Secrets().Informer().GetIndexer().Add(validExposerSecret(er))
@@ -3544,7 +3544,7 @@ acmeCertIssuer:
 				ts := newTestServer()
 				defer ts.Close()
 
-				rc, kubeInf, routeInf, _ := setupFixture(t, ts.URL)
+				rc, kubeInf, routeInf := setupFixture(t, ts.URL)
 				er := validExposerRoute()
 				_ = routeInf.InformersForOrGlobal(namespace).Route().V1().Routes().Informer().GetIndexer().Add(er)
 				_ = kubeInf.InformersForOrGlobal(namespace).Core().V1().Secrets().Informer().GetIndexer().Add(validExposerSecret(er))
