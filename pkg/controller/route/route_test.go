@@ -2060,6 +2060,8 @@ func TestSync_ReadyOrderAbandonsStaleRoute(t *testing.T) {
 		getErr error
 		// expectOrderCleared expects the stale order URI/status to be cleared without writing TLS.
 		expectOrderCleared bool
+		// expectSkipCleanup expects CleanupExposerObjects not to run.
+		expectSkipCleanup bool
 	}{
 		{
 			name:   "recreated",
@@ -2076,6 +2078,7 @@ func TestSync_ReadyOrderAbandonsStaleRoute(t *testing.T) {
 				route.Spec.Host = "other.example.com"
 				route.Annotations[api.AcmeStatusAnnotation] = `{"provisioningStatus":{"orderURI":"https://acme.example/order/new","orderStatus":"pending"}}`
 			},
+			expectSkipCleanup: true,
 		},
 		{
 			name:   "no longer managed",
@@ -2213,14 +2216,31 @@ acmeCertIssuer:
 			})
 
 			err := rc.sync(context.Background(), "default/test-route")
+			cleanups := 0
+			for _, action := range routeClient.Actions() {
+				if action.GetVerb() == "delete-collection" && action.GetResource().Resource == "routes" {
+					cleanups++
+				}
+			}
 			if tc.getErr != nil {
 				if err == nil || !strings.Contains(err.Error(), tc.getErr.Error()) {
 					t.Fatalf("expected error containing %q, got: %v", tc.getErr.Error(), err)
+				}
+				if cleanups != 0 {
+					t.Errorf("expected 0 exposer cleanups on Get error, got %d", cleanups)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("expected stale finalization to be abandoned without an error, got: %v", err)
+			}
+
+			expectedCleanups := 1
+			if tc.expectSkipCleanup {
+				expectedCleanups = 0
+			}
+			if cleanups != expectedCleanups {
+				t.Errorf("expected %d exposer cleanups, got %d", expectedCleanups, cleanups)
 			}
 
 			expectedUpdates := 0
