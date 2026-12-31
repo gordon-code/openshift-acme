@@ -35,6 +35,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	kapierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -500,6 +501,10 @@ func TestNeedsCertKey(t *testing.T) {
 
 	renewalShortLivedCert := generateTestCertificate(t, []string{host}, now.Add(-110*time.Hour), now.Add(50*time.Hour))
 
+	futureCert := generateTestCertificate(t, []string{host}, now.Add(30*time.Minute), now.Add(90*24*time.Hour))
+	farFutureCert := generateTestCertificate(t, []string{host}, now.Add(365*24*time.Hour), now.Add(455*24*time.Hour))
+	invertedCert := generateTestCertificate(t, []string{host}, now.Add(30*time.Minute), now.Add(-30*time.Minute))
+
 	parsedHealthy100, _ := healthyCert.Certificate()
 	threshold100 := proactiveRenewalThreshold(parsedHealthy100, 100*24*time.Hour)
 
@@ -706,6 +711,50 @@ func TestNeedsCertKey(t *testing.T) {
 				},
 			},
 			expectedReason: "In renewal period",
+		},
+		{
+			name:     "not yet valid - requeue at NotBefore",
+			evalTime: now,
+			route: &routev1.Route{
+				Spec: routev1.RouteSpec{
+					Host: host,
+					TLS: &routev1.TLSConfig{
+						Certificate: string(futureCert.Crt),
+						Key:         string(futureCert.Key),
+					},
+				},
+			},
+			expectedReason:  "",
+			expectedRequeue: 30 * time.Minute,
+		},
+		{
+			name:     "not yet valid - requeue delay is bounded",
+			evalTime: now,
+			route: &routev1.Route{
+				Spec: routev1.RouteSpec{
+					Host: host,
+					TLS: &routev1.TLSConfig{
+						Certificate: string(farFutureCert.Crt),
+						Key:         string(farFutureCert.Key),
+					},
+				},
+			},
+			expectedReason:  "",
+			expectedRequeue: time.Hour,
+		},
+		{
+			name:     "malformed cert with NotAfter before NotBefore is treated as expired",
+			evalTime: now,
+			route: &routev1.Route{
+				Spec: routev1.RouteSpec{
+					Host: host,
+					TLS: &routev1.TLSConfig{
+						Certificate: string(invertedCert.Crt),
+						Key:         string(invertedCert.Key),
+					},
+				},
+			},
+			expectedReason: "Already expired",
 		},
 	}
 
@@ -1218,6 +1267,62 @@ func TestSync_SchedulesRenewalRequeueForHealthyCert(t *testing.T) {
 	// Allow a few seconds tolerance for wall-clock advancement between cert generation and sync().
 	if diff := delay - expectedDelay; diff < -10*time.Second || diff > 10*time.Second {
 		t.Errorf("expected requeue delay ~%v, got %v (diff %v)", expectedDelay, delay, diff)
+	}
+}
+
+func TestSync_RequeuesNotYetValidCertInsteadOfReissuing(t *testing.T) {
+	rc, _, _, routeInf := newTestRouteController()
+	recorderQueue := &recordingRateLimitingQueue{
+		TypedRateLimitingInterface: rc.queue,
+		addedAfter:                 make(map[string]time.Duration),
+	}
+	rc.queue = recorderQueue
+
+	// The controller clock is 30 minutes behind the CA.
+	notBefore := time.Now().Add(30 * time.Minute)
+	certData := generateTestCertificate(t, []string{"example.com"}, notBefore, notBefore.Add(90*24*time.Hour))
+
+	route := &routev1.Route{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-route",
+			Namespace: "default",
+			Annotations: map[string]string{
+				"kubernetes.io/tls-acme": "true",
+			},
+		},
+		Spec: routev1.RouteSpec{
+			Host: "example.com",
+			TLS: &routev1.TLSConfig{
+				Certificate: string(certData.Crt),
+				Key:         string(certData.Key),
+			},
+		},
+		Status: routev1.RouteStatus{
+			Ingress: []routev1.RouteIngress{
+				{
+					Conditions: []routev1.RouteIngressCondition{
+						{
+							Type:   routev1.RouteAdmitted,
+							Status: corev1.ConditionTrue,
+						},
+					},
+				},
+			},
+		},
+	}
+	_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(route)
+
+	// There is no issuer available, so trying to order a new certificate would fail.
+	if err := rc.sync(context.Background(), "default/test-route"); err != nil {
+		t.Fatalf("expected sync not to order a new certificate, got: %v", err)
+	}
+
+	delay, ok := recorderQueue.addedAfter["default/test-route"]
+	if !ok {
+		t.Fatal("expected Route to be requeued for when its certificate becomes valid, but it was not")
+	}
+	if delay < 29*time.Minute || delay > 30*time.Minute {
+		t.Errorf("expected requeue delay ~30m, got %v", delay)
 	}
 }
 
@@ -1946,6 +2051,192 @@ acmeCertIssuer:
 	finalStatusAnn := finalRoute.Annotations[api.AcmeStatusAnnotation]
 	if !json.Valid([]byte(finalStatusAnn)) || strings.Contains(finalStatusAnn, "\n") {
 		t.Errorf("expected finalRoute status annotation to be single-line compact JSON, got %q", finalStatusAnn)
+	}
+}
+
+func TestSync_ReadyOrderAbandonsStaleRoute(t *testing.T) {
+	now := time.Now()
+	issuedCert := generateTestCertificate(t, []string{"example.com"}, now.Add(-1*time.Hour), now.Add(64*24*time.Hour))
+
+	key, err := rsa.GenerateKey(cryptorand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("failed to generate RSA key: %v", err)
+	}
+	keyPem := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+
+	recreate := func(route *routev1.Route) { route.UID = "recreated-uid" }
+
+	tt := []struct {
+		name string
+		// change is applied to the live Route while the controller works with the original one.
+		change func(route *routev1.Route)
+		// deleted removes the live Route instead of changing it.
+		deleted bool
+		// duringUpdate makes the change appear together with a conflict on the first update.
+		duringUpdate bool
+	}{
+		{
+			name:   "recreated",
+			change: recreate,
+		},
+		{
+			name:   "host changed",
+			change: func(route *routev1.Route) { route.Spec.Host = "other.example.com" },
+		},
+		{
+			name:   "no longer managed",
+			change: func(route *routev1.Route) { delete(route.Annotations, "kubernetes.io/tls-acme") },
+		},
+		{
+			name: "being deleted",
+			change: func(route *routev1.Route) {
+				deletionTimestamp := metav1.NewTime(now.Truncate(time.Second))
+				route.DeletionTimestamp = &deletionTimestamp
+			},
+		},
+		{
+			name:    "deleted",
+			deleted: true,
+		},
+		{
+			name:         "recreated between conflicting updates",
+			change:       recreate,
+			duringUpdate: true,
+		},
+	}
+
+	for _, tc := range tt {
+		t.Run(tc.name, func(t *testing.T) {
+			var ts *httptest.Server
+			ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Replay-Nonce", "test-nonce")
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/directory":
+					_, _ = fmt.Fprintf(w, `{"newNonce":%q,"newAccount":%q,"newOrder":%q}`, ts.URL+"/new-nonce", ts.URL+"/new-account", ts.URL+"/new-order")
+				case "/new-nonce":
+					w.WriteHeader(http.StatusNoContent)
+				case "/order/1":
+					_, _ = fmt.Fprintf(w, `{"status":"ready","finalize":%q}`, ts.URL+"/finalize/1")
+				case "/finalize/1":
+					_, _ = fmt.Fprintf(w, `{"status":"valid","certificate":%q}`, ts.URL+"/cert/1")
+				case "/cert/1":
+					w.Header().Set("Content-Type", "application/pem-certificate-chain")
+					_, _ = w.Write(issuedCert.Crt)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer ts.Close()
+
+			rc, routeClient, kubeInf, routeInf := newTestRouteController()
+
+			_ = kubeInf.InformersForOrGlobal("default").Core().V1().ConfigMaps().Informer().GetIndexer().Add(&corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-issuer",
+					Namespace: "default",
+				},
+				Data: map[string]string{
+					api.CertIssuerDataKey: `type: ACME
+secretName: letsencrypt-live
+acmeCertIssuer:
+  directoryURL: ` + ts.URL + `/directory`,
+				},
+			})
+			_ = kubeInf.InformersForOrGlobal("default").Core().V1().Secrets().Informer().GetIndexer().Add(&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "letsencrypt-live",
+					Namespace: "default",
+				},
+				Data: map[string][]byte{
+					corev1.TLSPrivateKeyKey: keyPem,
+				},
+			})
+
+			route := &routev1.Route{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-route",
+					Namespace: "default",
+					UID:       "original-uid",
+					Annotations: map[string]string{
+						"kubernetes.io/tls-acme":             "true",
+						"acme.openshift.io/cert-issuer-name": "test-issuer",
+						api.AcmeStatusAnnotation:             `{"provisioningStatus":{"orderURI":"` + ts.URL + `/order/1","orderStatus":"ready"}}`,
+					},
+				},
+				Spec: routev1.RouteSpec{
+					Host: "example.com",
+				},
+				Status: routev1.RouteStatus{
+					Ingress: []routev1.RouteIngress{
+						{
+							Conditions: []routev1.RouteIngressCondition{
+								{
+									Type:   routev1.RouteAdmitted,
+									Status: corev1.ConditionTrue,
+								},
+							},
+						},
+					},
+				},
+			}
+			_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(route)
+
+			changedRoute := route.DeepCopy()
+			if tc.change != nil {
+				tc.change(changedRoute)
+			}
+			liveRoute := changedRoute
+			if tc.duringUpdate {
+				liveRoute = route
+			}
+			if !tc.deleted {
+				if _, err := routeClient.RouteV1().Routes("default").Create(context.Background(), liveRoute, metav1.CreateOptions{}); err != nil {
+					t.Fatalf("failed to create Route: %v", err)
+				}
+			}
+
+			updates := 0
+			routeClient.PrependReactor("update", "routes", func(action coretesting.Action) (bool, runtime.Object, error) {
+				updates++
+				if !tc.duringUpdate || updates > 1 {
+					return false, nil, nil
+				}
+				if err := routeClient.Tracker().Update(action.GetResource(), changedRoute, "default"); err != nil {
+					return true, nil, err
+				}
+				return true, nil, kapierrors.NewConflict(action.GetResource().GroupResource(), "test-route", fmt.Errorf("the object has been modified"))
+			})
+
+			if err := rc.sync(context.Background(), "default/test-route"); err != nil {
+				t.Fatalf("expected stale finalization to be abandoned without an error, got: %v", err)
+			}
+
+			expectedUpdates := 0
+			if tc.duringUpdate {
+				expectedUpdates = 1
+			}
+			if updates != expectedUpdates {
+				t.Errorf("expected %d Route updates, got %d", expectedUpdates, updates)
+			}
+
+			gotRoute, err := routeClient.RouteV1().Routes("default").Get(context.Background(), "test-route", metav1.GetOptions{})
+			if tc.deleted {
+				if !kapierrors.IsNotFound(err) {
+					t.Fatalf("expected Route to stay deleted, got error: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("failed to get Route: %v", err)
+			}
+			if gotRoute.Spec.TLS != nil {
+				t.Error("expected TLS config not to be written to the changed Route")
+			}
+			if !reflect.DeepEqual(gotRoute.Annotations, changedRoute.Annotations) {
+				t.Errorf("expected annotations %v, got %v", changedRoute.Annotations, gotRoute.Annotations)
+			}
+		})
 	}
 }
 

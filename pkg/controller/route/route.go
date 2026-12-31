@@ -67,6 +67,9 @@ const (
 	ExposerFileKey = "exposer-file"
 	// BackoffGCInterval is the time that has to pass before next iteration of backoff GC is run
 	BackoffGCInterval = 1 * time.Minute
+	// maxNotYetValidRequeue caps the delay before re-checking a certificate that is not valid yet,
+	// so a corrected clock is noticed even if NotBefore appears to be far in the future.
+	maxNotYetValidRequeue = 1 * time.Hour
 )
 
 var (
@@ -444,6 +447,12 @@ func needsCertKey(t time.Time, route *routev1.Route) (string, time.Duration, err
 		return "Existing certificate doesn't match hostname", 0, nil
 	}
 
+	// The certificate is not valid yet, most likely because our clock is behind the CA's.
+	// Ordering a new one wouldn't help, so wait for this one to become valid.
+	if t.Before(certificate.NotBefore) && certificate.NotBefore.Before(certificate.NotAfter) {
+		return "", min(certificate.NotBefore.Sub(t), maxNotYetValidRequeue), nil
+	}
+
 	if !cert.IsValid(certificate, t) {
 		return "Already expired", 0, nil
 	}
@@ -591,7 +600,7 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 		} else {
 			klog.V(4).Infof("Route %q doesn't need new certificate.", key)
 			if requeueAfter > 0 {
-				klog.V(4).Infof("Scheduling next renewal check for Route %q in %v", key, requeueAfter)
+				klog.V(4).Infof("Scheduling next certificate check for Route %q in %v", key, requeueAfter)
 				rc.queue.AddAfter(key, requeueAfter)
 			}
 			if status.ProvisioningStatus.OrderURI != "" || status.ProvisioningStatus.OrderStatus != "" || status.ProvisioningStatus.Failures != 0 || status.ProvisioningStatus.OrderError != nil {
@@ -1161,8 +1170,22 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 		// burning Let's Encrypt rate limits on transient Kubernetes update conflicts.
 		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			freshRoute, getErr := rc.routeClient.RouteV1().Routes(routeReadOnly.Namespace).Get(ctx, routeReadOnly.Name, metav1.GetOptions{})
+			if kapierrors.IsNotFound(getErr) {
+				klog.V(2).Infof("Route %q: Order %q: Abandoning finalization because the Route does not exist anymore", key, order.URI)
+				return nil
+			}
 			if getErr != nil {
 				return getErr
+			}
+
+			// The Route might have been recreated or edited since the order was created.
+			// The certificate must only be written to the Route it was issued for.
+			if freshRoute.UID != routeReadOnly.UID ||
+				freshRoute.Spec.Host != routeReadOnly.Spec.Host ||
+				freshRoute.DeletionTimestamp != nil ||
+				!util.IsManaged(freshRoute, rc.annotation) {
+				klog.V(2).Infof("Route %q: Order %q: Abandoning finalization because the Route has changed", key, order.URI)
+				return nil
 			}
 
 			// We are updating the route and to avoid conflicts later we will also update the status together

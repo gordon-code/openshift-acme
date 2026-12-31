@@ -8,9 +8,9 @@ import (
 	"crypto/rsa"
 	"crypto/sha512"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"fmt"
-	"reflect"
 	"sync"
 	"time"
 
@@ -348,7 +348,8 @@ func (ac *AccountController) sync(ctx context.Context, key string) error {
 		}
 
 		// Register new account
-		privateKey, err := rsa.GenerateKey(rand.Reader, 4096)
+		var privateKey *rsa.PrivateKey
+		privateKey, err = rsa.GenerateKey(rand.Reader, 4096)
 		if err != nil {
 			return err
 		}
@@ -369,7 +370,7 @@ func (ac *AccountController) sync(ctx context.Context, key string) error {
 			return err
 		}
 
-		secret := &corev1.Secret{
+		secret = &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: certIssuer.SecretName,
 			},
@@ -384,9 +385,6 @@ func (ac *AccountController) sync(ctx context.Context, key string) error {
 		}
 		ac.recorder.Eventf(cmReadOnly, corev1.EventTypeNormal, "AcmeAccountProvisioned", "Provisioned new ACME account for issuer %q because its secret %s/%s was missing.", key, secret.Namespace, secret.Name)
 	}
-	if err != nil {
-		return err
-	}
 
 	client.Key, err = helpers.PrivateKeyFromSecret(secret)
 	if err != nil {
@@ -396,20 +394,12 @@ func (ac *AccountController) sync(ctx context.Context, key string) error {
 	// TODO: sign statuses with client.Key.Sign so the can't be modified externally
 
 	accountHash := hashAccount(acmeIssuer.Account)
+	legacyHash := legacyHashAccount(acmeIssuer.Account)
 
-	if reflect.DeepEqual(accountHash, []byte(acmeIssuer.Account.Status.Hash)) {
-		// Update the acme account to reflect user changes
-		account.Contact = acmeIssuer.Account.Contacts
+	accountChanged := accountHash != acmeIssuer.Account.Status.Hash && legacyHash != acmeIssuer.Account.Status.Hash
 
-		updateCtx, updateCtxCancel := context.WithTimeout(ctx, ac.acmeTimeout)
-		defer updateCtxCancel()
-		account, err = client.UpdateReg(updateCtx, account)
-		if err != nil {
-			return err
-		}
-		ac.recorder.Event(cmReadOnly, corev1.EventTypeNormal, "AcmeAccountUpdated", "ACME account was updated to reflect data in API.")
-		klog.V(2).Infof("Updated ACME account %s/%s to: %#v", cmReadOnly.Namespace, cmReadOnly.Name, account)
-	} else if len(acmeIssuer.Account.Status.URI) == 0 {
+	// A freshly registered account is already up to date.
+	if account == nil && (accountChanged || len(acmeIssuer.Account.Status.URI) == 0) {
 		getRegCtx, getRegCtxCancel := context.WithTimeout(ctx, ac.acmeTimeout)
 		defer getRegCtxCancel()
 		// url argument is not needed for RFC 8555 compliant CAs
@@ -418,14 +408,41 @@ func (ac *AccountController) sync(ctx context.Context, key string) error {
 			return err
 		}
 		klog.V(2).Infof("Refreshed account object %s/%s with data from ACME", cmReadOnly.Namespace, cmReadOnly.Name)
+
+		if accountChanged {
+			// Update the acme account to reflect user changes
+			account.Contact = acmeIssuer.Account.Contacts
+			// Contacts of an account that was never reconciled are adopted, not removed.
+			if len(account.Contact) == 0 && len(acmeIssuer.Account.Status.Hash) > 0 {
+				client.HTTPClient = httpClientRemovingContacts(account.URI, client.Key)
+			}
+
+			updateCtx, updateCtxCancel := context.WithTimeout(ctx, ac.acmeTimeout)
+			defer updateCtxCancel()
+			updatedAccount, err := client.UpdateReg(updateCtx, account)
+			if err != nil {
+				return err
+			}
+			// CAs are only required to send the account URL when looking the account up.
+			updatedAccount.URI = account.URI
+			account = updatedAccount
+			ac.recorder.Event(cmReadOnly, corev1.EventTypeNormal, "AcmeAccountUpdated", "ACME account was updated to reflect data in API.")
+			klog.V(2).Infof("Updated ACME account %s/%s to: %#v", cmReadOnly.Namespace, cmReadOnly.Name, account)
+		}
 	}
 
 	if account != nil {
 		acmeIssuer.Account.Status.URI = account.URI
-		acmeIssuer.Account.Contacts = account.Contact
+		// Some CAs don't return contacts, don't drop the configured ones in that case.
+		if len(account.Contact) > 0 {
+			acmeIssuer.Account.Contacts = account.Contact
+		}
 		acmeIssuer.Account.Status.OrdersURL = account.OrdersURL
 		acmeIssuer.Account.Status.AccountStatus = account.Status
-		acmeIssuer.Account.Status.Hash = fmt.Sprint(hashAccount(acmeIssuer.Account))
+		acmeIssuer.Account.Status.Hash = hashAccount(acmeIssuer.Account)
+	} else if acmeIssuer.Account.Status.Hash == legacyHash {
+		// Migrate legacy fmt.Sprint([64]byte) hashes to hex without contacting the CA.
+		acmeIssuer.Account.Status.Hash = accountHash
 	}
 
 	cm := cmReadOnly.DeepCopy()
@@ -448,6 +465,14 @@ func (ac *AccountController) sync(ctx context.Context, key string) error {
 	return nil
 }
 
-func hashAccount(account api.AcmeAccount) [64]byte {
-	return sha512.Sum512([]byte(fmt.Sprint(account.Contacts)))
+// hashAccount returns a hex encoded hash of the user configurable account fields.
+func hashAccount(account api.AcmeAccount) string {
+	sum := sha512.Sum512([]byte(fmt.Sprint(account.Contacts)))
+	return hex.EncodeToString(sum[:])
+}
+
+// legacyHashAccount returns the fmt.Sprint([64]byte) hash format stored by earlier controller versions.
+func legacyHashAccount(account api.AcmeAccount) string {
+	sum := sha512.Sum512([]byte(fmt.Sprint(account.Contacts)))
+	return fmt.Sprint(sum)
 }
