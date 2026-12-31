@@ -67,6 +67,9 @@ const (
 	ExposerFileKey = "exposer-file"
 	// BackoffGCInterval is the time that has to pass before next iteration of backoff GC is run
 	BackoffGCInterval = 1 * time.Minute
+	// maxNotYetValidRequeue caps the delay before re-checking a certificate that is not valid yet,
+	// so a corrected clock is noticed even if NotBefore appears to be far in the future.
+	maxNotYetValidRequeue = 1 * time.Hour
 )
 
 var (
@@ -444,6 +447,12 @@ func needsCertKey(t time.Time, route *routev1.Route) (string, time.Duration, err
 		return "Existing certificate doesn't match hostname", 0, nil
 	}
 
+	// The certificate is not valid yet, most likely because our clock is behind the CA's.
+	// Ordering a new one wouldn't help, so wait for this one to become valid.
+	if t.Before(certificate.NotBefore) && certificate.NotBefore.Before(certificate.NotAfter) {
+		return "", min(certificate.NotBefore.Sub(t), maxNotYetValidRequeue), nil
+	}
+
 	if !cert.IsValid(certificate, t) {
 		return "Already expired", 0, nil
 	}
@@ -591,7 +600,7 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 		} else {
 			klog.V(4).Infof("Route %q doesn't need new certificate.", key)
 			if requeueAfter > 0 {
-				klog.V(4).Infof("Scheduling next renewal check for Route %q in %v", key, requeueAfter)
+				klog.V(4).Infof("Scheduling next certificate check for Route %q in %v", key, requeueAfter)
 				rc.queue.AddAfter(key, requeueAfter)
 			}
 			if status.ProvisioningStatus.OrderURI != "" || status.ProvisioningStatus.OrderStatus != "" || status.ProvisioningStatus.Failures != 0 || status.ProvisioningStatus.OrderError != nil {
@@ -1159,10 +1168,44 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 
 		// Use RetryOnConflict to prevent dropping the in-memory private key and
 		// burning Let's Encrypt rate limits on transient Kubernetes update conflicts.
+		skipCleanup := false
 		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			skipCleanup = false
 			freshRoute, getErr := rc.routeClient.RouteV1().Routes(routeReadOnly.Namespace).Get(ctx, routeReadOnly.Name, metav1.GetOptions{})
+			if kapierrors.IsNotFound(getErr) {
+				klog.V(2).Infof("Route %q: Order %q: Abandoning finalization because the Route does not exist anymore", key, order.URI)
+				return nil
+			}
 			if getErr != nil {
 				return getErr
+			}
+
+			// The Route might have been recreated or edited since the order was created.
+			// The certificate must only be written to the Route it was issued for.
+			if freshRoute.UID != routeReadOnly.UID ||
+				freshRoute.DeletionTimestamp != nil ||
+				!util.IsManaged(freshRoute, rc.annotation) {
+				klog.V(2).Infof("Route %q: Order %q: Abandoning finalization because the Route has changed", key, order.URI)
+				return nil
+			}
+			if freshRoute.Spec.Host != routeReadOnly.Spec.Host {
+				klog.V(2).Infof("Route %q: Order %q: Abandoning finalization because the Route host changed from %q to %q", key, order.URI, routeReadOnly.Spec.Host, freshRoute.Spec.Host)
+				freshStatus, statusErr := rc.getStatus(freshRoute)
+				if statusErr != nil {
+					return fmt.Errorf("can't get status: %w", statusErr)
+				}
+				if freshStatus.ProvisioningStatus.OrderURI != order.URI {
+					// Another order is already tracking this Route UID; don't delete its exposer objects.
+					skipCleanup = true
+					return nil
+				}
+				freshStatus.ProvisioningStatus.OrderURI = ""
+				freshStatus.ProvisioningStatus.OrderStatus = ""
+				if statusErr := setStatus(&freshRoute.ObjectMeta, freshStatus); statusErr != nil {
+					return fmt.Errorf("can't set status: %w", statusErr)
+				}
+				_, updateErr := rc.routeClient.RouteV1().Routes(freshRoute.Namespace).Update(ctx, freshRoute, metav1.UpdateOptions{})
+				return updateErr
 			}
 
 			// We are updating the route and to avoid conflicts later we will also update the status together
@@ -1186,9 +1229,11 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 			return fmt.Errorf("can't update route %s/%s with new certificates after retries: %v", routeReadOnly.Namespace, routeReadOnly.Name, err)
 		}
 
-		err = rc.CleanupExposerObjects(ctx, routeReadOnly)
-		if err != nil {
-			klog.Errorf("Can't cleanup exposer objects: %v", err)
+		if !skipCleanup {
+			err = rc.CleanupExposerObjects(ctx, routeReadOnly)
+			if err != nil {
+				klog.Errorf("Can't cleanup exposer objects: %v", err)
+			}
 		}
 
 		// We have already updated the status when updating the Route.

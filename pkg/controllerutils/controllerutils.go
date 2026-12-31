@@ -76,15 +76,20 @@ func getIssuerConfigMapsForObject(obj metav1.ObjectMeta, globalIssuerNamesapce s
 			}
 		}
 
-		if lhsPrio < rhsPrio {
-			return true
+		// Lower numeric priority wins (e.g. letsencrypt-staging=50 before letsencrypt-live=100).
+		if lhsPrio != rhsPrio {
+			return lhsPrio < rhsPrio
 		}
 
-		if lhs.CreationTimestamp.After(rhs.CreationTimestamp.Time) {
-			return true
+		if !lhs.CreationTimestamp.Equal(&rhs.CreationTimestamp) {
+			return lhs.CreationTimestamp.After(rhs.CreationTimestamp.Time)
 		}
 
-		return false
+		if lhs.Namespace != rhs.Namespace {
+			return lhs.Namespace < rhs.Namespace
+		}
+
+		return lhs.Name < rhs.Name
 	})
 
 	return issuerConfigMaps, nil
