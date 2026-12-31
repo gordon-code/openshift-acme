@@ -502,6 +502,9 @@ func TestAccountController_Sync_ContactUpdate(t *testing.T) {
 			if !reflect.DeepEqual(server.updated, tc.wantUpdated) {
 				t.Errorf("expected account updates %v, got %v", tc.wantUpdated, server.updated)
 			}
+			if tc.wantUpdated == nil && server.requests != 0 {
+				t.Errorf("expected first sync not to contact the CA, got %d requests", server.requests)
+			}
 
 			cm, account := getTestAccount(t, client)
 			if !reflect.DeepEqual(account.Contacts, wantContacts) {
@@ -690,6 +693,44 @@ func TestRemoveContactsRoundTripper(t *testing.T) {
 		}
 		if err == nil || !strings.Contains(err.Error(), "can't sign account update JWS") {
 			t.Fatalf("expected sign error, got: %v", err)
+		}
+	})
+
+	t.Run("rewritten request updates GetBody to match rewritten Body", func(t *testing.T) {
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatalf("failed to generate key: %v", err)
+		}
+		base := &stubRoundTripper{}
+		rt := &removeContactsRoundTripper{base: base, accountURL: accountURL, key: key}
+		req, err := http.NewRequest(http.MethodPost, accountURL, bytes.NewBufferString(`{"protected":"eyJhbGciOiJSUzI1NiJ9","payload":"e30","signature":"abc"}`))
+		if err != nil {
+			t.Fatalf("failed to build request: %v", err)
+		}
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("expected rewrite to succeed, got: %v", err)
+		}
+		_ = resp.Body.Close()
+
+		bodyBytes, err := io.ReadAll(base.gotReq.Body)
+		if err != nil {
+			t.Fatalf("failed to read rewritten body: %v", err)
+		}
+		if base.gotReq.GetBody == nil {
+			t.Fatal("expected rewritten request to set GetBody")
+		}
+		replayReader, err := base.gotReq.GetBody()
+		if err != nil {
+			t.Fatalf("GetBody failed: %v", err)
+		}
+		defer func() { _ = replayReader.Close() }()
+		replayBytes, err := io.ReadAll(replayReader)
+		if err != nil {
+			t.Fatalf("failed to read GetBody: %v", err)
+		}
+		if !bytes.Equal(bodyBytes, replayBytes) {
+			t.Errorf("expected GetBody to match rewritten Body:\nbody:   %s\nreplay: %s", bodyBytes, replayBytes)
 		}
 	})
 }

@@ -2071,6 +2071,13 @@ func TestSync_ReadyOrderAbandonsStaleRoute(t *testing.T) {
 			expectOrderCleared: true,
 		},
 		{
+			name: "host changed with replaced order",
+			change: func(route *routev1.Route) {
+				route.Spec.Host = "other.example.com"
+				route.Annotations[api.AcmeStatusAnnotation] = `{"provisioningStatus":{"orderURI":"https://acme.example/order/new","orderStatus":"pending"}}`
+			},
+		},
+		{
 			name:   "no longer managed",
 			change: func(route *routev1.Route) { delete(route.Annotations, "kubernetes.io/tls-acme") },
 		},

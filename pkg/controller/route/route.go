@@ -1168,7 +1168,9 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 
 		// Use RetryOnConflict to prevent dropping the in-memory private key and
 		// burning Let's Encrypt rate limits on transient Kubernetes update conflicts.
+		skipCleanup := false
 		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			skipCleanup = false
 			freshRoute, getErr := rc.routeClient.RouteV1().Routes(routeReadOnly.Namespace).Get(ctx, routeReadOnly.Name, metav1.GetOptions{})
 			if kapierrors.IsNotFound(getErr) {
 				klog.V(2).Infof("Route %q: Order %q: Abandoning finalization because the Route does not exist anymore", key, order.URI)
@@ -1193,6 +1195,8 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 					return fmt.Errorf("can't get status: %w", statusErr)
 				}
 				if freshStatus.ProvisioningStatus.OrderURI != order.URI {
+					// Another order is already tracking this Route UID; don't delete its exposer objects.
+					skipCleanup = true
 					return nil
 				}
 				freshStatus.ProvisioningStatus.OrderURI = ""
@@ -1225,9 +1229,11 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 			return fmt.Errorf("can't update route %s/%s with new certificates after retries: %v", routeReadOnly.Namespace, routeReadOnly.Name, err)
 		}
 
-		err = rc.CleanupExposerObjects(ctx, routeReadOnly)
-		if err != nil {
-			klog.Errorf("Can't cleanup exposer objects: %v", err)
+		if !skipCleanup {
+			err = rc.CleanupExposerObjects(ctx, routeReadOnly)
+			if err != nil {
+				klog.Errorf("Can't cleanup exposer objects: %v", err)
+			}
 		}
 
 		// We have already updated the status when updating the Route.

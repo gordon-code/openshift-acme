@@ -68,6 +68,9 @@ func (rt *removeContactsRoundTripper) RoundTrip(req *http.Request) (*http.Respon
 
 	req = req.Clone(req.Context())
 	req.Body = io.NopCloser(bytes.NewReader(body))
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(body)), nil
+	}
 	req.ContentLength = int64(len(body))
 	return rt.base.RoundTrip(req)
 }
