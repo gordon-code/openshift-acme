@@ -92,12 +92,16 @@ func TestGetIssuerConfigMapsForObject_Order(t *testing.T) {
 	newer := older.Add(time.Hour)
 
 	newIssuer := func(namespace, name, priority string, created time.Time) *corev1.ConfigMap {
+		var annotations map[string]string
+		if priority != "<absent>" {
+			annotations = map[string]string{api.AcmePriorityAnnotation: priority}
+		}
 		return &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:              name,
 				Namespace:         namespace,
 				Labels:            api.AccountLabelSet,
-				Annotations:       map[string]string{api.AcmePriorityAnnotation: priority},
+				Annotations:       annotations,
 				CreationTimestamp: metav1.NewTime(created),
 			},
 		}
@@ -158,6 +162,23 @@ func TestGetIssuerConfigMapsForObject_Order(t *testing.T) {
 				newIssuer(localNamespace, "b", "50", older),
 			},
 			want: []string{"app-ns/b", "app-ns/c", "lets-encrypt/a"},
+		},
+		{
+			name: "missing, empty, and invalid priorities default to 0 while negative sorts first",
+			issuers: []*corev1.ConfigMap{
+				newIssuer(globalNamespace, "staging", "50", newer),
+				newIssuer(localNamespace, "missing", "<absent>", older),
+				newIssuer(localNamespace, "empty", "", older),
+				newIssuer(localNamespace, "invalid", "abc", older),
+				newIssuer(globalNamespace, "negative", "-1", older),
+			},
+			want: []string{
+				"lets-encrypt/negative",
+				"app-ns/empty",
+				"app-ns/invalid",
+				"app-ns/missing",
+				"lets-encrypt/staging",
+			},
 		},
 	}
 

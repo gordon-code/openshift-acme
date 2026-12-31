@@ -1205,25 +1205,8 @@ func (q *recordingRateLimitingQueue) AddAfter(item string, duration time.Duratio
 	q.TypedRateLimitingInterface.AddAfter(item, duration)
 }
 
-func TestSync_SchedulesRenewalRequeueForHealthyCert(t *testing.T) {
-	rc, _, _, routeInf := newTestRouteController()
-	recorderQueue := &recordingRateLimitingQueue{
-		TypedRateLimitingInterface: rc.queue,
-		addedAfter:                 make(map[string]time.Duration),
-	}
-	rc.queue = recorderQueue
-
-	now := time.Now()
-	// 47-day Let's Encrypt certificate issued 7 days ago (40 days remaining;
-	// proactive renewal window is [lifetime/3, lifetime/2)).
-	certData := generateTestCertificate(t, []string{"example.com"}, now.Add(-7*24*time.Hour), now.Add(40*24*time.Hour))
-	parsedCert, err := certData.Certificate()
-	if err != nil {
-		t.Fatalf("failed to parse test cert: %v", err)
-	}
-	threshold := proactiveRenewalThreshold(parsedCert, 47*24*time.Hour)
-
-	route := &routev1.Route{
+func newAdmittedTestRouteWithCert(certData *cert.CertPemData) *routev1.Route {
+	return &routev1.Route{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-route",
 			Namespace: "default",
@@ -1251,6 +1234,32 @@ func TestSync_SchedulesRenewalRequeueForHealthyCert(t *testing.T) {
 			},
 		},
 	}
+}
+
+func attachRecordingQueue(rc *RouteController) *recordingRateLimitingQueue {
+	recorderQueue := &recordingRateLimitingQueue{
+		TypedRateLimitingInterface: rc.queue,
+		addedAfter:                 make(map[string]time.Duration),
+	}
+	rc.queue = recorderQueue
+	return recorderQueue
+}
+
+func TestSync_SchedulesRenewalRequeueForHealthyCert(t *testing.T) {
+	rc, _, _, routeInf := newTestRouteController()
+	recorderQueue := attachRecordingQueue(rc)
+
+	now := time.Now()
+	// 47-day Let's Encrypt certificate issued 7 days ago (40 days remaining;
+	// proactive renewal window is [lifetime/3, lifetime/2)).
+	certData := generateTestCertificate(t, []string{"example.com"}, now.Add(-7*24*time.Hour), now.Add(40*24*time.Hour))
+	parsedCert, err := certData.Certificate()
+	if err != nil {
+		t.Fatalf("failed to parse test cert: %v", err)
+	}
+	threshold := proactiveRenewalThreshold(parsedCert, 47*24*time.Hour)
+
+	route := newAdmittedTestRouteWithCert(certData)
 	_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(route)
 
 	err = rc.sync(context.Background(), "default/test-route")
@@ -1272,57 +1281,30 @@ func TestSync_SchedulesRenewalRequeueForHealthyCert(t *testing.T) {
 
 func TestSync_RequeuesNotYetValidCertInsteadOfReissuing(t *testing.T) {
 	rc, _, _, routeInf := newTestRouteController()
-	recorderQueue := &recordingRateLimitingQueue{
-		TypedRateLimitingInterface: rc.queue,
-		addedAfter:                 make(map[string]time.Duration),
-	}
-	rc.queue = recorderQueue
+	recorderQueue := attachRecordingQueue(rc)
 
 	// The controller clock is 30 minutes behind the CA.
-	notBefore := time.Now().Add(30 * time.Minute)
+	notBefore := time.Now().Add(30 * time.Minute).Truncate(time.Second)
 	certData := generateTestCertificate(t, []string{"example.com"}, notBefore, notBefore.Add(90*24*time.Hour))
 
-	route := &routev1.Route{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-route",
-			Namespace: "default",
-			Annotations: map[string]string{
-				"kubernetes.io/tls-acme": "true",
-			},
-		},
-		Spec: routev1.RouteSpec{
-			Host: "example.com",
-			TLS: &routev1.TLSConfig{
-				Certificate: string(certData.Crt),
-				Key:         string(certData.Key),
-			},
-		},
-		Status: routev1.RouteStatus{
-			Ingress: []routev1.RouteIngress{
-				{
-					Conditions: []routev1.RouteIngressCondition{
-						{
-							Type:   routev1.RouteAdmitted,
-							Status: corev1.ConditionTrue,
-						},
-					},
-				},
-			},
-		},
-	}
+	route := newAdmittedTestRouteWithCert(certData)
 	_ = routeInf.InformersForOrGlobal("default").Route().V1().Routes().Informer().GetIndexer().Add(route)
 
 	// There is no issuer available, so trying to order a new certificate would fail.
+	before := time.Now()
 	if err := rc.sync(context.Background(), "default/test-route"); err != nil {
 		t.Fatalf("expected sync not to order a new certificate, got: %v", err)
 	}
+	after := time.Now()
 
 	delay, ok := recorderQueue.addedAfter["default/test-route"]
 	if !ok {
 		t.Fatal("expected Route to be requeued for when its certificate becomes valid, but it was not")
 	}
-	if delay < 29*time.Minute || delay > 30*time.Minute {
-		t.Errorf("expected requeue delay ~30m, got %v", delay)
+	minDelay := notBefore.Sub(after)
+	maxDelay := notBefore.Sub(before)
+	if delay < minDelay || delay > maxDelay {
+		t.Errorf("expected requeue delay in [%v, %v], got %v", minDelay, maxDelay, delay)
 	}
 }
 
@@ -2074,14 +2056,19 @@ func TestSync_ReadyOrderAbandonsStaleRoute(t *testing.T) {
 		deleted bool
 		// duringUpdate makes the change appear together with a conflict on the first update.
 		duringUpdate bool
+		// getErr injects a non-NotFound error on Routes().Get inside RetryOnConflict.
+		getErr error
+		// expectOrderCleared expects the stale order URI/status to be cleared without writing TLS.
+		expectOrderCleared bool
 	}{
 		{
 			name:   "recreated",
 			change: recreate,
 		},
 		{
-			name:   "host changed",
-			change: func(route *routev1.Route) { route.Spec.Host = "other.example.com" },
+			name:               "host changed",
+			change:             func(route *routev1.Route) { route.Spec.Host = "other.example.com" },
+			expectOrderCleared: true,
 		},
 		{
 			name:   "no longer managed",
@@ -2102,6 +2089,10 @@ func TestSync_ReadyOrderAbandonsStaleRoute(t *testing.T) {
 			name:         "recreated between conflicting updates",
 			change:       recreate,
 			duringUpdate: true,
+		},
+		{
+			name:   "get error is returned",
+			getErr: kapierrors.NewInternalError(fmt.Errorf("apiserver unavailable")),
 		},
 	}
 
@@ -2196,6 +2187,12 @@ acmeCertIssuer:
 				}
 			}
 
+			if tc.getErr != nil {
+				routeClient.PrependReactor("get", "routes", func(action coretesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tc.getErr
+				})
+			}
+
 			updates := 0
 			routeClient.PrependReactor("update", "routes", func(action coretesting.Action) (bool, runtime.Object, error) {
 				updates++
@@ -2208,12 +2205,19 @@ acmeCertIssuer:
 				return true, nil, kapierrors.NewConflict(action.GetResource().GroupResource(), "test-route", fmt.Errorf("the object has been modified"))
 			})
 
-			if err := rc.sync(context.Background(), "default/test-route"); err != nil {
+			err := rc.sync(context.Background(), "default/test-route")
+			if tc.getErr != nil {
+				if err == nil || !strings.Contains(err.Error(), tc.getErr.Error()) {
+					t.Fatalf("expected error containing %q, got: %v", tc.getErr.Error(), err)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("expected stale finalization to be abandoned without an error, got: %v", err)
 			}
 
 			expectedUpdates := 0
-			if tc.duringUpdate {
+			if tc.duringUpdate || tc.expectOrderCleared {
 				expectedUpdates = 1
 			}
 			if updates != expectedUpdates {
@@ -2233,7 +2237,18 @@ acmeCertIssuer:
 			if gotRoute.Spec.TLS != nil {
 				t.Error("expected TLS config not to be written to the changed Route")
 			}
-			if !reflect.DeepEqual(gotRoute.Annotations, changedRoute.Annotations) {
+			if tc.expectOrderCleared {
+				gotStatus, statusErr := rc.getStatus(gotRoute)
+				if statusErr != nil {
+					t.Fatalf("failed to decode Route status: %v", statusErr)
+				}
+				if gotStatus.ProvisioningStatus.OrderURI != "" || gotStatus.ProvisioningStatus.OrderStatus != "" {
+					t.Errorf("expected stale order URI/status to be cleared, got URI=%q status=%q", gotStatus.ProvisioningStatus.OrderURI, gotStatus.ProvisioningStatus.OrderStatus)
+				}
+				if gotStatus.ProvisioningStatus.Failures != 0 {
+					t.Errorf("expected failures to remain 0, got %d", gotStatus.ProvisioningStatus.Failures)
+				}
+			} else if !reflect.DeepEqual(gotRoute.Annotations, changedRoute.Annotations) {
 				t.Errorf("expected annotations %v, got %v", changedRoute.Annotations, gotRoute.Annotations)
 			}
 		})

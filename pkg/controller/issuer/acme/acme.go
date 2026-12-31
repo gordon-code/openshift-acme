@@ -347,43 +347,10 @@ func (ac *AccountController) sync(ctx context.Context, key string) error {
 			return err
 		}
 
-		// Register new account
-		var privateKey *rsa.PrivateKey
-		privateKey, err = rsa.GenerateKey(rand.Reader, 4096)
+		account, secret, err = ac.registerAccount(ctx, client, cmReadOnly, certIssuer, key)
 		if err != nil {
 			return err
 		}
-		client.Key = privateKey
-
-		keyPem := pem.EncodeToMemory(&pem.Block{
-			Type:  "RSA PRIVATE KEY",
-			Bytes: x509.MarshalPKCS1PrivateKey(privateKey),
-		})
-
-		registerCtx, registerCtxCancel := context.WithTimeout(ctx, ac.acmeTimeout)
-		defer registerCtxCancel()
-		account = &acme.Account{
-			Contact: acmeIssuer.Account.Contacts,
-		}
-		account, err = client.Register(registerCtx, account, acceptTerms)
-		if err != nil {
-			return err
-		}
-
-		secret = &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: certIssuer.SecretName,
-			},
-			Type: corev1.SecretTypeOpaque,
-			Data: map[string][]byte{
-				corev1.TLSPrivateKeyKey: keyPem,
-			},
-		}
-		secret, err = ac.kubeClient.CoreV1().Secrets(cmReadOnly.Namespace).Create(ctx, secret, metav1.CreateOptions{})
-		if err != nil {
-			return err
-		}
-		ac.recorder.Eventf(cmReadOnly, corev1.EventTypeNormal, "AcmeAccountProvisioned", "Provisioned new ACME account for issuer %q because its secret %s/%s was missing.", key, secret.Namespace, secret.Name)
 	}
 
 	client.Key, err = helpers.PrivateKeyFromSecret(secret)
@@ -400,34 +367,9 @@ func (ac *AccountController) sync(ctx context.Context, key string) error {
 
 	// A freshly registered account is already up to date.
 	if account == nil && (accountChanged || len(acmeIssuer.Account.Status.URI) == 0) {
-		getRegCtx, getRegCtxCancel := context.WithTimeout(ctx, ac.acmeTimeout)
-		defer getRegCtxCancel()
-		// url argument is not needed for RFC 8555 compliant CAs
-		account, err = client.GetReg(getRegCtx, "")
+		account, err = ac.reconcileAccount(ctx, client, cmReadOnly, acmeIssuer, accountChanged)
 		if err != nil {
 			return err
-		}
-		klog.V(2).Infof("Refreshed account object %s/%s with data from ACME", cmReadOnly.Namespace, cmReadOnly.Name)
-
-		if accountChanged {
-			// Update the acme account to reflect user changes
-			account.Contact = acmeIssuer.Account.Contacts
-			// Contacts of an account that was never reconciled are adopted, not removed.
-			if len(account.Contact) == 0 && len(acmeIssuer.Account.Status.Hash) > 0 {
-				client.HTTPClient = httpClientRemovingContacts(account.URI, client.Key)
-			}
-
-			updateCtx, updateCtxCancel := context.WithTimeout(ctx, ac.acmeTimeout)
-			defer updateCtxCancel()
-			updatedAccount, err := client.UpdateReg(updateCtx, account)
-			if err != nil {
-				return err
-			}
-			// CAs are only required to send the account URL when looking the account up.
-			updatedAccount.URI = account.URI
-			account = updatedAccount
-			ac.recorder.Event(cmReadOnly, corev1.EventTypeNormal, "AcmeAccountUpdated", "ACME account was updated to reflect data in API.")
-			klog.V(2).Infof("Updated ACME account %s/%s to: %#v", cmReadOnly.Namespace, cmReadOnly.Name, account)
 		}
 	}
 
@@ -463,6 +405,91 @@ func (ac *AccountController) sync(ctx context.Context, key string) error {
 	}
 
 	return nil
+}
+
+func (ac *AccountController) registerAccount(
+	ctx context.Context,
+	client *acme.Client,
+	cmReadOnly *corev1.ConfigMap,
+	certIssuer *api.CertIssuer,
+	key string,
+) (*acme.Account, *corev1.Secret, error) {
+	privateKey, err := rsa.GenerateKey(rand.Reader, 4096)
+	if err != nil {
+		return nil, nil, err
+	}
+	client.Key = privateKey
+
+	keyPem := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(privateKey),
+	})
+
+	registerCtx, registerCtxCancel := context.WithTimeout(ctx, ac.acmeTimeout)
+	defer registerCtxCancel()
+	account := &acme.Account{
+		Contact: certIssuer.AcmeCertIssuer.Account.Contacts,
+	}
+	account, err = client.Register(registerCtx, account, acceptTerms)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: certIssuer.SecretName,
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{
+			corev1.TLSPrivateKeyKey: keyPem,
+		},
+	}
+	secret, err = ac.kubeClient.CoreV1().Secrets(cmReadOnly.Namespace).Create(ctx, secret, metav1.CreateOptions{})
+	if err != nil {
+		return nil, nil, err
+	}
+	ac.recorder.Eventf(cmReadOnly, corev1.EventTypeNormal, "AcmeAccountProvisioned", "Provisioned new ACME account for issuer %q because its secret %s/%s was missing.", key, secret.Namespace, secret.Name)
+	return account, secret, nil
+}
+
+func (ac *AccountController) reconcileAccount(
+	ctx context.Context,
+	client *acme.Client,
+	cmReadOnly *corev1.ConfigMap,
+	acmeIssuer *api.AcmeCertIssuer,
+	accountChanged bool,
+) (*acme.Account, error) {
+	getRegCtx, getRegCtxCancel := context.WithTimeout(ctx, ac.acmeTimeout)
+	defer getRegCtxCancel()
+	// url argument is not needed for RFC 8555 compliant CAs
+	account, err := client.GetReg(getRegCtx, "")
+	if err != nil {
+		return nil, err
+	}
+	klog.V(2).Infof("Refreshed account object %s/%s with data from ACME", cmReadOnly.Namespace, cmReadOnly.Name)
+
+	if !accountChanged {
+		return account, nil
+	}
+
+	// Update the acme account to reflect user changes
+	account.Contact = acmeIssuer.Account.Contacts
+	// Contacts of an account that was never reconciled are adopted, not removed.
+	if len(account.Contact) == 0 && len(acmeIssuer.Account.Status.Hash) > 0 {
+		client.HTTPClient = httpClientRemovingContacts(account.URI, client.Key)
+	}
+
+	updateCtx, updateCtxCancel := context.WithTimeout(ctx, ac.acmeTimeout)
+	defer updateCtxCancel()
+	updatedAccount, err := client.UpdateReg(updateCtx, account)
+	if err != nil {
+		return nil, err
+	}
+	// CAs are only required to send the account URL when looking the account up.
+	updatedAccount.URI = account.URI
+	ac.recorder.Event(cmReadOnly, corev1.EventTypeNormal, "AcmeAccountUpdated", "ACME account was updated to reflect data in API.")
+	klog.V(2).Infof("Updated ACME account %s/%s to: %#v", cmReadOnly.Namespace, cmReadOnly.Name, updatedAccount)
+	return updatedAccount, nil
 }
 
 // hashAccount returns a hex encoded hash of the user configurable account fields.

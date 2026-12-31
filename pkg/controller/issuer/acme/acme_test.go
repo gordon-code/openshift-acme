@@ -1,6 +1,7 @@
 package acme
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -11,7 +12,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -22,7 +25,9 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
 
@@ -164,6 +169,10 @@ type fakeACMEServer struct {
 	// accountKey, when set, is used to verify signatures of account updates.
 	accountKey *rsa.PublicKey
 
+	// Optional HTTP status overrides for error-path tests.
+	newAccountStatus    int
+	updateAccountStatus int
+
 	mu       sync.Mutex
 	contacts []string
 	requests int
@@ -198,7 +207,16 @@ func (s *fakeACMEServer) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/new-nonce":
 		return
-	case "/new-account", "/account/1":
+	case "/new-account":
+		if s.newAccountStatus != 0 {
+			w.WriteHeader(s.newAccountStatus)
+			return
+		}
+	case "/account/1":
+		if s.updateAccountStatus != 0 {
+			w.WriteHeader(s.updateAccountStatus)
+			return
+		}
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -509,4 +527,169 @@ func TestAccountController_Sync_ContactUpdate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAccountController_Sync_ErrorsAndURIRefresh(t *testing.T) {
+	contacts := []string{"mailto:admin@example.com"}
+
+	t.Run("secret create failure after registration returns error", func(t *testing.T) {
+		server := newFakeACMEServer(t, nil, true)
+		ac, client, _ := newTestAccountController(t, api.AcmeAccount{Contacts: contacts}, server)
+		client.PrependReactor("create", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("secret quota exceeded")
+		})
+
+		err := ac.sync(context.Background(), "default/test-issuer")
+		if err == nil || !strings.Contains(err.Error(), "secret quota exceeded") {
+			t.Fatalf("expected secret create error, got: %v", err)
+		}
+		if len(server.created) != 1 {
+			t.Errorf("expected 1 registration attempt, got %d", len(server.created))
+		}
+	})
+
+	t.Run("GetReg error returns error", func(t *testing.T) {
+		server := newFakeACMEServer(t, contacts, true)
+		server.newAccountStatus = http.StatusInternalServerError
+		ac, _, informers := newTestAccountController(t, api.AcmeAccount{
+			Contacts: contacts,
+			Status:   api.AcmeAccountStatus{Hash: hexContactsHash(contacts)},
+		}, server)
+		addTestAccountSecret(t, informers)
+
+		if err := ac.sync(context.Background(), "default/test-issuer"); err == nil {
+			t.Fatal("expected GetReg error, got nil")
+		}
+	})
+
+	t.Run("UpdateReg error returns error", func(t *testing.T) {
+		server := newFakeACMEServer(t, contacts, true)
+		server.updateAccountStatus = http.StatusInternalServerError
+		ac, _, informers := newTestAccountController(t, api.AcmeAccount{
+			Contacts: []string{"mailto:new@example.com"},
+			Status: api.AcmeAccountStatus{
+				URI:  server.URL + "/account/1",
+				Hash: hexContactsHash(contacts),
+			},
+		}, server)
+		addTestAccountSecret(t, informers)
+
+		if err := ac.sync(context.Background(), "default/test-issuer"); err == nil {
+			t.Fatal("expected UpdateReg error, got nil")
+		}
+	})
+
+	t.Run("empty URI with unchanged hash refreshes via GetReg without UpdateReg", func(t *testing.T) {
+		server := newFakeACMEServer(t, contacts, true)
+		ac, client, informers := newTestAccountController(t, api.AcmeAccount{
+			Contacts: contacts,
+			Status:   api.AcmeAccountStatus{Hash: hexContactsHash(contacts)},
+		}, server)
+		addTestAccountSecret(t, informers)
+
+		if err := ac.sync(context.Background(), "default/test-issuer"); err != nil {
+			t.Fatalf("expected URI refresh to succeed, got: %v", err)
+		}
+		if len(server.updated) != 0 {
+			t.Errorf("expected no UpdateReg call, got %v", server.updated)
+		}
+		_, account := getTestAccount(t, client)
+		if want := server.URL + "/account/1"; account.Status.URI != want {
+			t.Errorf("expected account URI %q, got %q", want, account.Status.URI)
+		}
+	})
+}
+
+type stubRoundTripper struct {
+	gotReq *http.Request
+}
+
+func (s *stubRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	s.gotReq = req
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("read boom") }
+func (failingReader) Close() error             { return nil }
+
+type failingSigner struct{}
+
+func (failingSigner) Public() crypto.PublicKey { return nil }
+func (failingSigner) Sign(io.Reader, []byte, crypto.SignerOpts) ([]byte, error) {
+	return nil, errors.New("sign boom")
+}
+
+func TestRemoveContactsRoundTripper(t *testing.T) {
+	const accountURL = "https://acme.example/account/1"
+
+	t.Run("passthrough for non-POST, non-matching URL, and nil body", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			method string
+			url    string
+			body   io.Reader
+		}{
+			{name: "GET request", method: http.MethodGet, url: accountURL, body: strings.NewReader("ignored")},
+			{name: "different URL", method: http.MethodPost, url: "https://acme.example/new-order", body: strings.NewReader(`{}`)},
+			{name: "nil body", method: http.MethodPost, url: accountURL, body: nil},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				base := &stubRoundTripper{}
+				rt := &removeContactsRoundTripper{base: base, accountURL: accountURL, key: failingSigner{}}
+				req, err := http.NewRequest(tc.method, tc.url, tc.body)
+				if err != nil {
+					t.Fatalf("failed to build request: %v", err)
+				}
+				resp, err := rt.RoundTrip(req)
+				if err != nil {
+					t.Fatalf("expected passthrough without error, got: %v", err)
+				}
+				_ = resp.Body.Close()
+				if base.gotReq != req {
+					t.Error("expected original request to be forwarded unmodified")
+				}
+			})
+		}
+	})
+
+	t.Run("body read error", func(t *testing.T) {
+		rt := &removeContactsRoundTripper{base: &stubRoundTripper{}, accountURL: accountURL, key: failingSigner{}}
+		req, _ := http.NewRequest(http.MethodPost, accountURL, nil)
+		req.Body = failingReader{}
+		resp, err := rt.RoundTrip(req)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "read boom") {
+			t.Fatalf("expected read error, got: %v", err)
+		}
+	})
+
+	t.Run("malformed JWS JSON", func(t *testing.T) {
+		rt := &removeContactsRoundTripper{base: &stubRoundTripper{}, accountURL: accountURL, key: failingSigner{}}
+		req, _ := http.NewRequest(http.MethodPost, accountURL, bytes.NewBufferString("{invalid"))
+		resp, err := rt.RoundTrip(req)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "can't decode account update JWS") {
+			t.Fatalf("expected decode error, got: %v", err)
+		}
+	})
+
+	t.Run("signing error", func(t *testing.T) {
+		rt := &removeContactsRoundTripper{base: &stubRoundTripper{}, accountURL: accountURL, key: failingSigner{}}
+		req, _ := http.NewRequest(http.MethodPost, accountURL, bytes.NewBufferString(`{"protected":"eyJhbGciOiJSUzI1NiJ9","payload":"e30","signature":"abc"}`))
+		resp, err := rt.RoundTrip(req)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "can't sign account update JWS") {
+			t.Fatalf("expected sign error, got: %v", err)
+		}
+	})
 }

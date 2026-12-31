@@ -1181,11 +1181,27 @@ func (rc *RouteController) sync(ctx context.Context, key string) error {
 			// The Route might have been recreated or edited since the order was created.
 			// The certificate must only be written to the Route it was issued for.
 			if freshRoute.UID != routeReadOnly.UID ||
-				freshRoute.Spec.Host != routeReadOnly.Spec.Host ||
 				freshRoute.DeletionTimestamp != nil ||
 				!util.IsManaged(freshRoute, rc.annotation) {
 				klog.V(2).Infof("Route %q: Order %q: Abandoning finalization because the Route has changed", key, order.URI)
 				return nil
+			}
+			if freshRoute.Spec.Host != routeReadOnly.Spec.Host {
+				klog.V(2).Infof("Route %q: Order %q: Abandoning finalization because the Route host changed from %q to %q", key, order.URI, routeReadOnly.Spec.Host, freshRoute.Spec.Host)
+				freshStatus, statusErr := rc.getStatus(freshRoute)
+				if statusErr != nil {
+					return fmt.Errorf("can't get status: %w", statusErr)
+				}
+				if freshStatus.ProvisioningStatus.OrderURI != order.URI {
+					return nil
+				}
+				freshStatus.ProvisioningStatus.OrderURI = ""
+				freshStatus.ProvisioningStatus.OrderStatus = ""
+				if statusErr := setStatus(&freshRoute.ObjectMeta, freshStatus); statusErr != nil {
+					return fmt.Errorf("can't set status: %w", statusErr)
+				}
+				_, updateErr := rc.routeClient.RouteV1().Routes(freshRoute.Namespace).Update(ctx, freshRoute, metav1.UpdateOptions{})
+				return updateErr
 			}
 
 			// We are updating the route and to avoid conflicts later we will also update the status together
